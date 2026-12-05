@@ -254,7 +254,9 @@ def _open_browser(url):
         raise OSError(f"no browser could be opened; the lesson is at {url}")
 
 
-WATCHED = 10  # seconds: an open lesson tab asks every 3 s, so one quieter than this is taken as closed
+# Seconds since an open lesson tab last asked for news, under which it is taken as open. A tab asks every 3 s, but a
+# browser slows the timers of a tab left in the background to about once a minute, so the margin is wide.
+WATCHED = 90
 
 
 def latest_file(git_dir):
@@ -262,39 +264,43 @@ def latest_file(git_dir):
     return Path(git_dir) / "meet-your-code-lessons.latest"
 
 
-def _watched(root, git_dir):
-    """Whether a lesson tab polled this checkout's server in the last WATCHED seconds (it then updates itself)."""
-    earlier = _earlier(Path(git_dir) / "meet-your-code-lessons.server", root)
-    if earlier is None:
-        return False
+def polled_file(git_dir):
+    """A file whose change time is when a lesson tab last asked /latest.json (set to 0 when the tab closes). It sits
+    beside the checkout, not in the server, so a restart for the next lesson does not forget an open tab."""
+    return Path(git_dir) / "meet-your-code-lessons.polled"
+
+
+def _watched(git_dir):
+    """Whether a lesson tab for this checkout asked in the last WATCHED seconds, and so shows a new lesson itself."""
     try:
-        with urlopen(f"http://127.0.0.1:{earlier[0]}/latest.json?peek", timeout=2) as answer:
-            polled = json.load(answer).get("polled")
-    except (OSError, ValueError, AttributeError):  # governance: allow-silent SF002: a server that cannot say has no tab to count on, so the tab is opened
+        asked = polled_file(git_dir).stat().st_mtime
+    except FileNotFoundError:  # governance: allow-silent SF002: no file means no tab has ever asked, so none is open
         return False
-    return isinstance(polled, (int, float)) and polled < WATCHED
+    return time.time() - asked < WATCHED
 
 
 def _record_latest(git_dir, start, end):
-    """Record start..end as the checkout's newest lesson, whole or not at all, for an open tab to pick up."""
-    lesson_url(0, start, end)  # only full commit ids are recorded
+    """Record start..end as the checkout's newest lesson, whole or not at all, for an open tab to pick up.
+    Each hook writes its own temporary file, so two merges' hooks never rename each other's."""
     path = latest_file(git_dir)
-    part = path.with_name(path.name + ".part")
+    part = path.with_name(f"{path.name}.{os.getpid()}.part")
     part.write_text(f"{start} {end}\n")
     os.replace(part, path)
 
 
 def open_lesson(root, start, end, opener=_open_browser):
     """Serve `root`'s overview on its port and show it on the merge range start..end. A lesson tab already open
-    for this checkout picks the range up by itself, so the browser is asked only when none is (#9347)."""
+    for this checkout picks the range up by itself, so the browser is asked only when none is (#9347). The range
+    is recorded once the server answers with the overview as it is after the merge, so the tab redraws from that."""
     try:
+        lesson_url(0, start, end)  # only full commit ids, checked before anything starts
         root = Path(root)
         git_dir = _git(root, "rev-parse", "--absolute-git-dir")
         if git_dir is None:
             raise OSError(f"{root} is not a git repository")
-        watched = _watched(root, git_dir)
-        _record_latest(git_dir, start, end)
+        watched = _watched(git_dir)
         url = lesson_url(_server_port(root), start, end)
+        _record_latest(git_dir, start, end)
         if watched:
             print(f"meet-your-code: the open lesson tab shows {url} by itself", flush=True)
         else:

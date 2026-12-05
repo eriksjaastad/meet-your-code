@@ -1,7 +1,6 @@
 import contextlib
 import fcntl
 import io
-import json
 import os
 import subprocess
 import sys
@@ -129,40 +128,46 @@ class LessonUrlTest(unittest.TestCase):
         git(repo, "init", "-q")
         return repo
 
-    def open_with(self, polled, earlier=(9000, 77)):
-        """open_lesson with the earlier server (if any) saying a tab last asked `polled` seconds ago."""
+    def open_with(self, asked_ago):
+        """open_lesson where a lesson tab last asked `asked_ago` seconds ago (None: never; 0 epoch: it closed)."""
         repo, opened = self.repo(), []
-        answer = io.BytesIO(json.dumps({"from": A, "to": B, "polled": polled}).encode())
+        polled = repo / ".git" / "meet-your-code-lessons.polled"
+        if asked_ago is not None:
+            polled.touch()
+            when = 0 if asked_ago == "closed" else time.time() - asked_ago
+            os.utime(polled, (when, when))
+        latest = repo / ".git" / "meet-your-code-lessons.latest"
+        seen_at_restart = []
         with (
-            mock.patch.object(lessons, "_server_port", return_value=9000),
-            mock.patch.object(lessons, "_earlier", return_value=earlier),
-            mock.patch.object(lessons, "urlopen", return_value=answer) as asked,
+            mock.patch.object(lessons, "_server_port", side_effect=lambda root: seen_at_restart.append(latest.exists()) or 9000),
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
             self.assertEqual(lessons.open_lesson(repo, A, B, opener=opened.append), 0)
-        latest = (repo / ".git" / "meet-your-code-lessons.latest").read_text()
-        return opened, out.getvalue(), latest, asked
+        self.assertEqual(seen_at_restart, [False], "the range is recorded once the new server answers, not before")
+        self.assertEqual(latest.read_text(), f"{A} {B}\n")
+        return opened, out.getvalue()
 
     def test_open_lesson_hands_the_range_url_to_the_opener_when_no_tab_is_open(self):
         url = f"http://127.0.0.1:9000/?from={A}&to={B}"
-        for polled, earlier in ((None, (9000, 77)), (60.0, (9000, 77)), (1.0, None)):
-            with self.subTest(polled=polled, earlier=earlier):
-                opened, _, latest, _ = self.open_with(polled, earlier)
-                self.assertEqual(opened, [url])
-                self.assertEqual(latest, f"{A} {B}\n")
+        for asked_ago in (None, "closed", lessons.WATCHED + 5):
+            with self.subTest(asked_ago=asked_ago):
+                self.assertEqual(self.open_with(asked_ago)[0], [url])
 
     def test_an_open_tab_is_left_to_update_itself_and_the_browser_is_not_asked(self):
-        opened, out, latest, asked = self.open_with(2.5)
-        self.assertEqual(opened, [])
-        self.assertIn("the open lesson tab shows http://127.0.0.1:9000/", out)
-        self.assertEqual(latest, f"{A} {B}\n")
-        self.assertEqual(asked.call_args.args[0], "http://127.0.0.1:9000/latest.json?peek")
+        # A tab in the background may ask only once a minute: still open.
+        for asked_ago in (1, 65):
+            with self.subTest(asked_ago=asked_ago):
+                opened, out = self.open_with(asked_ago)
+                self.assertEqual(opened, [])
+                self.assertIn("the open lesson tab shows http://127.0.0.1:9000/", out)
 
-    def test_a_bad_range_is_not_recorded(self):
+    def test_a_bad_range_or_a_failed_start_is_not_recorded(self):
         repo = self.repo()
         with mock.patch.object(lessons, "_server_port") as port:
             self.assertEqual(quiet(lessons.open_lesson, repo, "HEAD", B)[0], 1)
         port.assert_not_called()
+        with mock.patch.object(lessons, "_server_port", side_effect=OSError("did not answer")):
+            self.assertEqual(quiet(lessons.open_lesson, repo, A, B)[0], 1)
         self.assertFalse((repo / ".git" / "meet-your-code-lessons.latest").exists())
 
     def test_on_macos_the_browser_opens_in_the_background(self):

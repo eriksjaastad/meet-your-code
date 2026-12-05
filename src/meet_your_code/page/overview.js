@@ -1748,8 +1748,9 @@ async function getJson(path, fetchFn) {
   }
 }
 
-/** Fetch `/overview.json` from the local server and mount the overview app into `root` for the range in `search`;
- * resolves to the element it drew into. A redraw replaces `root` with an empty copy, so no click is handled twice. */
+/** Fetch `/overview.json` from the local server and mount the overview app into `root` for the range in `search`.
+ * Resolves to `{ root, ok }`: the element it drew into, and whether everything the page asked for came back.
+ * A redraw replaces `root` with an empty copy, so no click is handled twice. */
 export async function boot(root, search = globalThis.location?.search) {
   if (root.dataset?.mounted) {
     const fresh = root.cloneNode(false);
@@ -1766,11 +1767,14 @@ export async function boot(root, search = globalThis.location?.search) {
     if (data?.project && typeof document !== "undefined") {
       document.title = `Meet Your Code — ${data.project}`;
     }
-    createApp(root, data, await loadTeach(), postTeacher, modeStore, await loadChanges(search), postLessonLog, loadLearning);
+    const teach = await loadTeach();
+    const changes = await loadChanges(search);
+    createApp(root, data, teach, postTeacher, modeStore, changes, postLessonLog, loadLearning);
+    return { root, ok: !teach?.error && !changes?.error };
   } catch (err) {
     root.innerHTML = `<div class="ov-error">Could not load project overview: ${esc(err?.message || err)}</div>`;
+    return { root, ok: false };
   }
-  return root;
 }
 
 export const POLL_MS = 3000;
@@ -1786,19 +1790,16 @@ export function markedTitle(title, n) {
 }
 
 /** Ask `/latest.json` every `every` ms for the newest lesson range (#9347) and call `onNew(range)` when it differs
- * from the first one seen. A 404 (no lessons for this folder) stops asking. */
-export function watchLatest(onNew, { fetchFn = fetch, every = POLL_MS, later = setTimeout } = {}) {
-  let seen;
+ * from the range on show (`shown`, "FROM..TO"). The range counts as shown only once `onNew` resolves true, so a
+ * redraw that failed is tried again at the next ask. A 404 (no lessons for this folder) stops asking. */
+export function watchLatest(onNew, { shown = "", fetchFn = fetch, every = POLL_MS, later = setTimeout } = {}) {
   async function tick() {
     try {
       const response = await fetchFn("/latest.json", { cache: "no-store" });
       if (response.status === 404) return;
       const said = response.ok ? await response.json() : null;
-      if (said) {
-        const key = said.from && said.to ? `${said.from}..${said.to}` : "";
-        if (seen !== undefined && key && key !== seen) await onNew(said);
-        seen = key;
-      }
+      const key = said?.from && said?.to ? `${said.from}..${said.to}` : "";
+      if (key && key !== shown && (await onNew(said))) shown = key;
     } catch {
       // The server restarts for each new lesson, so a failed ask is expected: ask again next time.
     }
@@ -1808,8 +1809,9 @@ export function watchLatest(onNew, { fetchFn = fetch, every = POLL_MS, later = s
 }
 
 /** Keep a lesson tab on the newest lesson without taking focus (#9347): a new range is drawn in place, and while
- * the tab is not being looked at its title counts the new ones and its favicon gets a dot, both cleared on view. */
-function followLessons(root) {
+ * the tab is not being looked at its title counts the new ones and its favicon gets a dot, both cleared on view.
+ * Closing the tab tells the server, so the next lesson opens a tab again. */
+function followLessons(root, from, to) {
   const icon = document.querySelector('link[rel="icon"]');
   const plainIcon = icon?.getAttribute("href");
   let unseen = 0;
@@ -1822,17 +1824,24 @@ function followLessons(root) {
     unseen = 0;
     mark();
   });
-  watchLatest(async (range) => {
-    const search = `?${new URLSearchParams({ from: range.from, to: range.to })}`;
-    history.replaceState(history.state, "", search);
-    root = await boot(root, search);
-    if (document.hidden) unseen += 1;
-    mark();
-  });
+  addEventListener("pagehide", () => navigator.sendBeacon?.("/latest.json"));
+  watchLatest(
+    async (range) => {
+      const search = `?${new URLSearchParams({ from: range.from, to: range.to })}`;
+      history.replaceState(history.state, "", search);
+      const drawn = await boot(root, search);
+      root = drawn.root;
+      if (drawn.ok && document.hidden) unseen += 1;
+      mark();
+      return drawn.ok;
+    },
+    { shown: `${from}..${to}` },
+  );
 }
 
 if (typeof document !== "undefined" && typeof fetch === "function") {
   const root = document.getElementById("app");
+  const query = new URLSearchParams(location.search);
   // Only a lesson tab (opened on a range) follows new lessons; the plain overview stays as drawn.
-  if (root) boot(root).then((drawn) => new URLSearchParams(location.search).get("to") && followLessons(drawn));
+  if (root) boot(root).then((drawn) => query.get("from") && query.get("to") && followLessons(drawn.root, query.get("from"), query.get("to")));
 }

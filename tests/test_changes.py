@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -227,18 +228,22 @@ class ChangesServerTest(MergeCase):
         status, body = self.get(self.serve({"error": "git rev-parse failed: bad config"}), "/changes.json")
         self.assertEqual((status, json.loads(body)), (500, {"error": "git rev-parse failed: bad config"}))
 
-    def test_latest_json_gives_the_recorded_range_and_counts_only_a_tabs_asks(self):
-        # #9347: an open lesson tab polls this; `lessons open` peeks to decide whether to open one.
+    def test_latest_json_gives_the_recorded_range_and_notes_each_ask_until_the_tab_closes(self):
+        # #9347: an open lesson tab polls this; `lessons open` reads the noted time to decide whether to open one.
         server = self.serve(self.snap)
         latest = self.root / ".git" / "meet-your-code-lessons.latest"
-        status, body = self.get(server, "/latest.json?peek")
-        self.assertEqual((status, json.loads(body)), (200, {"from": None, "to": None, "polled": None}))
+        polled = self.root / ".git" / "meet-your-code-lessons.polled"
+        status, body = self.get(server, "/latest.json")
+        self.assertEqual((status, json.loads(body)), (200, {"from": None, "to": None}))
         latest.write_text(f"{self.start} {self.end}\n")
-        self.assertIsNone(json.loads(self.get(server, "/latest.json?peek")[1])["polled"], "a peek is not a tab")
-        self.assertEqual(json.loads(self.get(server, "/latest.json")[1]), {"from": self.start, "to": self.end, "polled": None})
-        polled = json.loads(self.get(server, "/latest.json?peek")[1])["polled"]
-        self.assertIsInstance(polled, float)
-        self.assertLess(polled, 5)
+        os.utime(polled, (1, 1))
+        self.assertEqual(json.loads(self.get(server, "/latest.json")[1]), {"from": self.start, "to": self.end})
+        self.assertLess(time.time() - polled.stat().st_mtime, 5)
+        conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/latest.json", body=b"")  # what the tab's beacon sends as it closes
+        self.assertEqual(conn.getresponse().status, 204)
+        self.assertEqual(polled.stat().st_mtime, 0)
         latest.write_text("half a line")
         status, body = self.get(server, "/latest.json")
         self.assertEqual(status, 500)

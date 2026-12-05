@@ -1,7 +1,7 @@
 // The overview page's modules as functions, then once in a real browser against `meet-your-code DIR`.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1685,35 +1685,51 @@ test("markedTitle counts unseen lessons in front of the title and drops the coun
   assert.equal(markedTitle("(3 new) Meet Your Code — demo", 0), "Meet Your Code — demo");
 });
 
-test("watchLatest reports a range only when it changes, rides out a restarting server and stops at a 404", async () => {
-  const answers = [
-    { from: "a", to: "b" }, // the range the tab opened on: not new
-    new Error("connection refused"), // the server restarting for the next lesson
-    { from: "a", to: "b" },
-    { from: "b", to: "c" },
-    { status: 404 },
-  ];
+// Run watchLatest over `answers` (an Error is a refused connection), with `drawn` saying whether each redraw worked.
+async function watched(shown, answers, drawn = () => true) {
   const asked = [];
   const seen = [];
   let next;
-  watchLatest((range) => seen.push(`${range.from}..${range.to}`), {
-    fetchFn: async (path) => {
-      asked.push(path);
-      const answer = answers.shift();
-      if (answer instanceof Error) throw answer;
-      return answer.status ? { status: 404, ok: false } : { status: 200, ok: true, json: async () => answer };
+  watchLatest(
+    (range) => (seen.push(`${range.from}..${range.to}`), drawn(seen.length)),
+    {
+      shown,
+      fetchFn: async (path) => {
+        asked.push(path);
+        const answer = answers.shift();
+        if (answer instanceof Error) throw answer;
+        return answer.status ? { status: 404, ok: false } : { status: 200, ok: true, json: async () => answer };
+      },
+      later: (tick) => (next = tick),
     },
-    later: (tick) => (next = tick),
-  });
-  for (let i = 0; i < 6; i += 1) {
+  );
+  for (let i = 0; i < 8; i += 1) {
     await new Promise((ok) => setImmediate(ok));
     const tick = next;
     next = undefined;
     tick?.();
   }
+  return { asked, seen };
+}
+
+test("watchLatest redraws only a range other than the one on show, rides out a restarting server and stops at a 404", async () => {
+  const { asked, seen } = await watched("a..b", [
+    { from: "a", to: "b" }, // the range the tab opened on: not new
+    new Error("connection refused"), // the server restarting for the next lesson
+    { from: "b", to: "c" },
+    { from: "b", to: "c" },
+    { status: 404 },
+  ]);
   assert.deepEqual(seen, ["b..c"]);
   assert.equal(asked.length, 5, "no ask after the 404");
   assert.ok(asked.every((p) => p === "/latest.json"));
+});
+
+test("watchLatest catches up a tab opened on an older range, and tries a failed redraw again", async () => {
+  const newer = { from: "b", to: "c" };
+  assert.deepEqual((await watched("a..b", [newer, { status: 404 }])).seen, ["b..c"], "the first answer is already newer");
+  const { seen } = await watched("a..b", [newer, newer, newer, { status: 404 }], (n) => n > 1);
+  assert.deepEqual(seen, ["b..c", "b..c"], "the first redraw failed, the second worked, the third ask is quiet");
 });
 
 // #9347 in a real browser: a second lesson reaches the open tab by itself, `lessons open` does not open the browser
@@ -1775,6 +1791,14 @@ test("an open lesson tab shows the next lesson in place and marks it until viewe
     assert.equal(await page.title(), title);
     assert.equal(await page.locator('link[rel="icon"]').getAttribute("href"), "data:,");
     assert.deepEqual(errors, []);
+
+    // Closing the tab tells the server, so the next lesson opens a tab again (in the background).
+    await page.goto("about:blank"); // leaving the page, as closing the tab does: both fire pagehide
+    const polled = join(dir, ".git", "meet-your-code-lessons.polled");
+    for (let i = 0; i < 50 && statSync(polled).mtimeMs !== 0; i += 1) await new Promise((ok) => setTimeout(ok, 100));
+    writeFileSync(join(dir, "a.py"), source(4));
+    const fourth = commit("feat: Return four");
+    assert.match(open(third, fourth), /^http:\/\/127\.0\.0\.1:\d+\/\?from=/, "no tab is open now, so the browser is asked");
   } finally {
     await browser?.close();
     try {

@@ -1,9 +1,10 @@
 """Localhost HTTP server for the live chart page, SSE event stream, component overview, and AI Teacher."""
 
+import contextlib
 import http.server
 import json
+import os
 import sys
-import time
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -63,8 +64,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(file.read_bytes())
 
     def do_POST(self):
-        """Handle POST `/teacher` (explanations and Teach-Back) and POST `/lesson-log` (a merge question's answer or skip)."""
+        """Handle POST `/teacher` (explanations and Teach-Back), POST `/lesson-log` (a merge question's answer or skip) and POST `/latest.json` (a lesson tab closing)."""
         path = self.requestline.split()[1].partition("?")[0]
+        if path == "/latest.json":
+            return self.latest()
         if path == "/lesson-log" and self.server.teach_packet is not None:
             return self.lesson_log()
         if path != "/teacher" or self.server.teach_packet is None:
@@ -193,21 +196,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._write_json(200, found)
 
     def latest(self):
-        """The newest lesson range `lessons open` recorded for this checkout (#9347): an open lesson tab asks every
-        few seconds and shows a new one in place, so the browser never comes to the front. `polled` is how many
-        seconds ago a tab last asked; `?peek` (what `lessons open` sends to decide whether to open one) is not counted."""
-        if self.server.latest_file is None:
+        """The newest lesson range `lessons open` recorded for this checkout (#9347). An open lesson tab asks every
+        few seconds and shows a new one in place, so the browser never comes to the front; each ask is noted in a
+        file `lessons open` reads to tell whether a tab is open. POST is the tab saying it is closing."""
+        if self.server.lesson_dir is None:
             return self.send_error(404)
+        polled = lessons.polled_file(self.server.lesson_dir)
+        if self.command == "POST":
+            # Sent as the tab closes. Another site could send it too: the worst it does is open a lesson tab.
+            with contextlib.suppress(FileNotFoundError):  # no tab ever asked: nothing to forget
+                os.utime(polled, (0, 0))
+            self.send_response(204)
+            return self.end_headers()
+        latest = lessons.latest_file(self.server.lesson_dir)
         try:
-            start, end = self.server.latest_file.read_text().split()
+            start, end = latest.read_text().split()
         except FileNotFoundError:  # no lesson opened for this checkout yet
             start = end = None
         except (OSError, ValueError) as exc:
-            return self._write_json(500, {"error": f"could not read {self.server.latest_file}: {exc}"})
-        now, last = time.monotonic(), self.server.polled
-        if "peek" not in parse_qs(self.requestline.split()[1].partition("?")[2], keep_blank_values=True):
-            self.server.polled = now
-        return self._write_json(200, {"from": start, "to": end, "polled": None if last is None else round(now - last, 1)})
+            return self._write_json(500, {"error": f"could not read {latest}: {exc}"})
+        try:
+            polled.touch()
+        except OSError as exc:
+            return self._write_json(500, {"error": f"could not note this tab in {polled}: {exc}"})
+        return self._write_json(200, {"from": start, "to": end})
 
     def events(self):
         """Stream newer state messages from the hub as Server-Sent Events with periodic keep-alives."""
@@ -253,7 +265,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.teach_packet = None
         self.teach_json = None
         self.teacher_connection = None
-        self.overview = self.git = self.latest_file = None
+        self.overview = self.git = self.lesson_dir = None
 
     def _start(self, port):
         """Verify all static page assets exist, refuse port 80, and bind the server to 127.0.0.1."""
@@ -300,7 +312,6 @@ class OverviewServer(Server):
         # /changes.json maps a merge's files onto this payload, so it needs the parsed form and where it was drawn.
         self.overview = payload if isinstance(payload, dict) else json.loads(self.overview_json)
         self.git = git  # changes.snapshot as the payload was drawn, None outside git, or {"error": why}
-        # /latest.json: the lesson range `lessons open` last recorded, and when a lesson tab last asked for it.
+        # Where `lessons open` records the newest range and /latest.json notes when a lesson tab last asked.
         git_dir = git and "error" not in git and lessons._git(git["root"], "rev-parse", "--absolute-git-dir")
-        self.latest_file = lessons.latest_file(git_dir) if git_dir else None
-        self.polled = None
+        self.lesson_dir = git_dir or None

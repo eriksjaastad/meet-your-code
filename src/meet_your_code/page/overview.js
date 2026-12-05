@@ -1365,6 +1365,112 @@ export function initialState(data, section = sections(data)[0]?.key ?? null) {
   return { section, tab: null, component: null, shared: null, pair: null, file: null, question: null, mode: "vibe" };
 }
 
+// #9352: three ways to ask for teaching on the local page: from where I left off, the whole app, or one part.
+export const TEACH_TITLE = "Teach me";
+export const STALE_PAGE = "This page shows older code than the folder has now: reload it to go on.";
+export const NOTHING_NEW = "Nothing new to teach: you have seen every part, and none has changed since.";
+const TOUR_NAMES = { left: "From where you left off", all: "The whole app" };
+const TOUR_DONE = {
+  left: "That was everything new. Next time, From where I left off starts at whatever has changed.",
+  all: "That was every part of the app.",
+};
+
+/** The lesson ids in the order "the whole app" walks them: the packet's own (Python, then JavaScript; each language's
+ * components, then its shared helper files), leaving out any the page has no part for. */
+export function lessonOrder(teach, data) {
+  return list(teach?.lessons)
+    .map((x) => x?.id)
+    .filter((id) => typeof id === "string" && lessonState(data, id));
+}
+
+/** The lesson ids "from where I left off" walks: all but the parts `/taught.json` says are taught and unchanged since. */
+export function leftOffOrder(teach, data, parts) {
+  return lessonOrder(teach, data).filter((id) => !parts?.[id]);
+}
+
+/** The page state that opens lesson `id` ("<kind>:<language>:<name>") in `mode`, or null when the page has no such part. */
+export function lessonState(data, id, mode = "vibe") {
+  const [, kind, language, name] = String(id).match(/^(component|shared):([a-z]+):(.+)$/) || [];
+  const section = sections(data).find((s) => s.key === SECTION_OF[language]);
+  if (!section) return null;
+  const found =
+    kind === "shared"
+      ? list(section.info.shared).some((s) => (s.file || s.name) === name)
+      : list(section.info.components).some((c) => c.name === name);
+  if (!found) return null;
+  return { ...initialState(data, section.key), mode, ...(kind === "shared" ? { shared: name } : { component: name }) };
+}
+
+// A lesson's name as a person reads it: the part's own name, with its language when the app has two.
+function partLabel(teach, id) {
+  const lesson = list(teach?.lessons).find((x) => x?.id === id);
+  const language = String(id).split(":")[1];
+  const both = new Set(list(teach?.lessons).map((x) => x?.language)).size > 1;
+  return `${lesson?.name ?? String(id).split(":").slice(2).join(":")}${both ? ` (${LANGUAGE_LABELS[language] || language})` : ""}`;
+}
+
+/** The three ways to ask for teaching (#9352), at the top of the first screen: "From where I left off" only where this
+ * computer keeps a record of what was taught, and a plain list of parts when "One part" is open. */
+export function renderTeachMe(teaching, teach, data) {
+  const ids = lessonOrder(teach, data);
+  if (!teaching || !ids.length) return "";
+  const card = (action, title, meta, extra = "") =>
+    `<button type="button" class="ov-card${extra}" data-action="${action}"${action === "teach-pick" ? ` aria-expanded="${Boolean(teaching.picking)}"` : ""}>
+        <div class="ov-card-head"><span class="ov-card-title">${esc(title)}</span></div>
+        <div class="ov-card-meta">${esc(meta)}</div>
+      </button>`;
+  let leftMeta = "Starts at the first part that is new, or changed since you last saw it.";
+  if (teaching.parts) {
+    const next = leftOffOrder(teach, data, teaching.parts)[0];
+    leftMeta = next ? `Starts at ${partLabel(teach, next)}, the first part that is new or changed since you saw it.` : NOTHING_NEW;
+  }
+  const cards = [
+    teaching.leftOff ? card("teach-left-off", "From where I left off", leftMeta, " ov-teach-first") : "",
+    card("teach-all", "The whole app", `Every part, one at a time, in order: ${plural(ids.length, "part", "parts")}.`),
+    card("teach-pick", "One part", "Pick a part and see its lesson."),
+  ].join("");
+  const status = teaching.pending
+    ? `<p class="ov-card-meta" role="status">Checking what you have seen…</p>`
+    : teaching.error
+      ? `<p class="ov-error" role="alert">${esc(teaching.error)}</p>`
+      : teaching.said
+        ? `<p class="ov-card-meta" role="status">${esc(teaching.said)}</p>`
+        : "";
+  const picker = teaching.picking
+    ? `<h3 class="ov-changes-sub">Which part?</h3><div class="ov-grid">${ids
+        .map((id) => {
+          const shared = id.startsWith("shared:");
+          return `<button type="button" class="ov-card" data-action="teach-open" data-part="${esc(id)}">
+              <div class="ov-card-head"><span class="ov-card-title${shared ? " mono" : ""}">${esc(partLabel(teach, id))}</span>${
+                shared ? `<span class="ov-kind-badge ov-kind-shared">shared</span>` : ""
+              }${teaching.parts?.[id] ? `<span class="ov-taught-badge">seen</span>` : ""}</div>
+            </button>`;
+        })
+        .join("")}</div>`
+    : "";
+  return `<section class="ov-teach-me" aria-label="${esc(TEACH_TITLE)}">
+    <h2 class="ov-section-head">${esc(TEACH_TITLE)}</h2>
+    <div class="ov-grid">${cards}</div>
+    ${status}
+    ${picker}
+  </section>`;
+}
+
+/** The bar over a walk through the lessons (#9352): which walk, which part of how many, Next and Stop. */
+export function renderTour(teaching, teach) {
+  const tour = teaching?.tour;
+  const noted = teaching?.noteError
+    ? `<p class="ov-error" role="alert">Could not note that you saw this lesson, so it may be taught again: ${esc(teaching.noteError)}</p>`
+    : "";
+  if (!tour) return noted;
+  const last = tour.at >= tour.ids.length - 1;
+  return `<div class="ov-tour" role="region" aria-label="${esc(TOUR_NAMES[tour.mode])}">
+      <span class="ov-tour-where">${esc(TOUR_NAMES[tour.mode])}: part ${tour.at + 1} of ${tour.ids.length}, ${esc(partLabel(teach, tour.ids[tour.at]))}</span>
+      <button type="button" data-action="tour-next">${last ? "Done" : "Next part &rarr;"}</button>
+      <button type="button" class="ov-skip" data-action="tour-stop">Stop</button>
+    </div>${noted}`;
+}
+
 export const LEARNING_TITLE = "Am I learning?";
 export const NO_LESSONS = "No lessons yet: they start after your next merge.";
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -1488,8 +1594,9 @@ export function renderLearning(found) {
 }
 
 /** Render the full project overview HTML (header, main drill-down view, questions rail, and packages sidebar).
- * `learning` is undefined where there is no learning log (/try/), else the "Am I learning?" view's state. */
-export function renderOverview(data, state = initialState(data), teach = undefined, lit = new Set(), talk = {}, changes = undefined, merge = {}, learning = undefined) {
+ * `learning` is undefined where there is no learning log (/try/), else the "Am I learning?" view's state;
+ * `teaching` is undefined where teaching is not asked for on the page (/try/), else its state (#9352). */
+export function renderOverview(data, state = initialState(data), teach = undefined, lit = new Set(), talk = {}, changes = undefined, merge = {}, learning = undefined, teaching = undefined) {
   if (learning?.open) return `${renderHeader(data, true)}${renderLearning(learning.found)}`;
   const marked = new Set([...lit].map((id) => esc(id)));
   // The merge's lesson leads the first screen, above the questions at every width (#9326).
@@ -1503,7 +1610,7 @@ export function renderOverview(data, state = initialState(data), teach = undefin
     ${renderHeader(data, learning !== undefined)}
     ${home ? renderChanges(changes, data, teach, merge) : ""}
     <div class="ov-layout"${layoutAttrs}>
-      <main class="ov-main">${renderMain(data, state, teach, talk, changes)}</main>
+      <main class="ov-main">${renderTour(teaching, teach)}${home ? renderTeachMe(teaching, teach, data) : ""}${renderMain(data, state, teach, talk, changes)}</main>
       ${questionsHtml}
       ${renderPackages(data?.packages, data?.packages_unreadable, data?.packages_read, data?.packages_not_read)}
     </div>
@@ -1534,6 +1641,12 @@ export function postTaught(body) {
   return postJson("/taught", body);
 }
 
+/** POST that part `id`'s lesson was shown on a page drawn from commit `at` (#9352), so "From where I left off" moves
+ * past it; a server now on other code refuses it. */
+export function postNote(id, at) {
+  return postJson("/taught", { part: id, at });
+}
+
 /** POST a merge question's answer or skip to the learning log (#9327); a refusal keeps the server's other fields. */
 export function postLessonLog(body) {
   return postJson("/lesson-log", body);
@@ -1557,8 +1670,11 @@ async function postJson(path, body) {
   }
 }
 
-/** Mount the interactive overview page into DOM element `root` and wire click navigation over `data`. */
-export function createApp(root, data, teach = undefined, post = postTeacher, modes = modeStore, changes = undefined, postLog = postLessonLog, learn = undefined) {
+/** Mount the interactive overview page into DOM element `root` and wire click navigation over `data`.
+ * `asked` turns on asking for teaching on the page (#9352): {} for the whole app and one part, plus, where this
+ * computer keeps a record of what was taught, `progress()` (a fresh /taught.json), `note(id)` (a lesson seen), and
+ * `parts` and `at` (/taught.json as the page loaded) or `error` (why it could not be read) for "From where I left off". */
+export function createApp(root, data, teach = undefined, post = postTeacher, modes = modeStore, changes = undefined, postLog = postLessonLog, learn = undefined, asked = undefined) {
   let state = { ...initialState(data), mode: modes.get() };
   let lit = new Set(); // stays lit after Back, so the boxes are still marked while walking the components
   const talk = {}; // per question: chosen style, typed text, latest lesson and check
@@ -1567,6 +1683,14 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
   let merge = {}; // the merge's one question (#9327): typed text, pending, error, then how it went
   // The "Am I learning?" view (#9328): undefined without a log to read (/try/), else whether it is open and what it read.
   let learning = learn ? {} : undefined;
+  // Teaching asked for on the page (#9352): the record as last read, a walk through the lessons, the part picker.
+  let teaching = asked
+    ? { leftOff: Boolean(asked.progress), parts: asked.parts, error: asked.error && `Could not tell where you left off: ${asked.error}` }
+    : undefined;
+  const noted = new Set(); // lessons this page has noted as seen (or tried to), so each is sent once
+  let asking = 0; // bumped by every click, so a "From where I left off" answer that comes after another click is dropped
+  let waiting = false; // a hidden tab waits to be looked at before noting the lesson on show
+  const doc = globalThis.document;
 
   const field = (name) => root.querySelector?.(`[name="${name}"]`)?.value;
 
@@ -1581,8 +1705,78 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
 
   function draw() {
     save();
-    root.innerHTML = renderOverview(data, state, teach, lit, talk, changes, merge, learning);
+    root.innerHTML = renderOverview(data, state, teach, lit, talk, changes, merge, learning, teaching);
     shown = state.question || lessonId(state);
+    noteSeen();
+  }
+
+  // A part's lesson on show is noted as taught (#9352), however it was opened, so "From where I left off" moves on:
+  // only while it is drawn on this page (not under "Am I learning?", not after a newer lesson replaced the page) and
+  // the tab is looked at. One that fails is said on the page and not sent again from it.
+  async function noteSeen() {
+    const id = !learning?.open && !state.pair && findLesson(teach, state)?.id;
+    if (!id || !asked?.note || noted.has(id) || root.isConnected === false) return;
+    if (doc?.hidden) {
+      if (waiting) return;
+      waiting = true;
+      const seen = () => {
+        if (doc.hidden) return;
+        doc.removeEventListener("visibilitychange", seen);
+        waiting = false;
+        noteSeen(); // whatever lesson is on show by then
+      };
+      doc.addEventListener("visibilitychange", seen);
+      return;
+    }
+    noted.add(id);
+    const reply = await asked.note(id);
+    if (reply?.error) teaching = { ...teaching, noteError: reply.error };
+    else teaching = { ...teaching, parts: { ...teaching.parts, [id]: teaching.parts?.[id] || { at: "now" } } };
+    draw();
+  }
+
+  // Open the walk's part `at`, or end the walk after its last part and say so on the first screen.
+  function walkTo(at) {
+    const tour = teaching.tour;
+    if (at >= tour.ids.length) {
+      teaching = { ...teaching, tour: null, said: TOUR_DONE[tour.mode] };
+      state = { ...initialState(data), mode: state.mode };
+    } else {
+      teaching = { ...teaching, tour: { ...tour, at }, said: null, error: null, picking: false };
+      state = lessonState(data, tour.ids[at], state.mode) || state;
+    }
+    draw();
+    root.scrollIntoView?.({ block: "start" });
+  }
+
+  function startWalk(mode, ids) {
+    teaching = { ...teaching, tour: { mode, ids, at: 0 } };
+    walkTo(0);
+  }
+
+  // "From where I left off": read the record afresh, then walk every part not taught and unchanged since.
+  async function leftOff() {
+    const mine = asking;
+    teaching = { ...teaching, pending: true, said: null, error: null };
+    draw();
+    const found = await asked.progress();
+    if (mine !== asking || root.isConnected === false) return; // another click came first, or a newer lesson replaced the page
+    teaching = { ...teaching, pending: false };
+    if (found?.error || !found?.parts) {
+      teaching.error = `Could not tell where you left off: ${found?.error || "the server sent no answer"}`;
+      draw();
+      return;
+    }
+    if (found.at !== asked.at) {
+      teaching.error = STALE_PAGE;
+      draw();
+      return;
+    }
+    teaching.parts = found.parts;
+    const ids = leftOffOrder(teach, data, found.parts);
+    if (ids.length) return startWalk("left", ids);
+    teaching.said = NOTHING_NEW;
+    draw();
   }
 
   // Send one teacher request for question `qid` and draw its answer into `key` when it comes back.
@@ -1617,6 +1811,8 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
     if (!target) return;
     const action = target.getAttribute("data-action");
     const value = (name) => target.getAttribute(name);
+    asking += 1;
+    if (teaching?.pending) teaching = { ...teaching, pending: false };
     if (action === "explain") {
       const qid = value("data-question");
       const cur = talk[qid] || {};
@@ -1664,6 +1860,37 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
     }
     if (action === "close-learning") {
       learning = {};
+      draw();
+      return;
+    }
+    if (teaching && action === "teach-left-off" && asked.progress) {
+      leftOff();
+      return;
+    }
+    if (teaching && action === "teach-all") {
+      startWalk("all", lessonOrder(teach, data));
+      return;
+    }
+    if (teaching && action === "teach-pick") {
+      teaching = { ...teaching, picking: !teaching.picking, said: null, error: null };
+      draw();
+      return;
+    }
+    if (teaching && action === "teach-open") {
+      const opened = lessonState(data, value("data-part"), state.mode);
+      if (!opened) return;
+      teaching = { ...teaching, tour: null, picking: false };
+      state = opened;
+      draw();
+      root.scrollIntoView?.({ block: "start" });
+      return;
+    }
+    if (teaching?.tour && action === "tour-next") {
+      walkTo(teaching.tour.at + 1);
+      return;
+    }
+    if (teaching?.tour && action === "tour-stop") {
+      teaching = { ...teaching, tour: null };
       draw();
       return;
     }
@@ -1744,15 +1971,19 @@ export function noteTaught(root, changes, redraw, post = postTaught, doc = globa
   doc.addEventListener("visibilitychange", seen);
 }
 
-// The questions packet, undefined when this server has none (404), or {error} when loading it failed.
+// The header naming the commit the overview and its lessons were drawn from (#9352), or null.
+const drawnAt = (response) => response.headers?.get?.("X-Meet-Your-Code-At") || null;
+
+// {teach, at}: the questions packet, undefined when this server has none (404), or {error} when loading it failed,
+// and the commit it was drawn from.
 async function loadTeach() {
   try {
     const response = await fetch("/teach.json", { cache: "no-store" });
-    if (response.status === 404) return undefined;
-    if (!response.ok) return { error: `Server returned HTTP ${response.status}` };
-    return await response.json();
+    if (response.status === 404) return { teach: undefined, at: null };
+    if (!response.ok) return { teach: { error: `Server returned HTTP ${response.status}` }, at: null };
+    return { teach: await response.json(), at: drawnAt(response) };
   } catch (err) {
-    return { error: String(err?.message || err) };
+    return { teach: { error: String(err?.message || err) }, at: null };
   }
 }
 
@@ -1771,10 +2002,17 @@ export function loadLearning(fetchFn = fetch) {
   return getJson("/learning.json", fetchFn);
 }
 
-// GET `path` as JSON: its object, or {error} with the server's reason.
-async function getJson(path, fetchFn) {
+/** Which parts are taught and unchanged since, from `/taught.json` (#9352): {parts}, undefined where this computer
+ * keeps no record for the folder (404: not a git repository), or {error} with the server's reason. */
+export function loadProgress(fetchFn = fetch) {
+  return getJson("/taught.json", fetchFn, true);
+}
+
+// GET `path` as JSON: its object, or {error} with the server's reason; undefined for a 404 when `optional`.
+async function getJson(path, fetchFn, optional = false) {
   try {
     const response = await fetchFn(path, { cache: "no-store" });
+    if (optional && response.status === 404) return undefined;
     const said = await response.json().catch(() => null);
     if (!response.ok) return { error: typeof said?.error === "string" && said.error ? said.error : `Server returned HTTP ${response.status}` };
     return said && typeof said === "object" ? said : { error: "the server sent no answer" };
@@ -1802,9 +2040,20 @@ export async function boot(root, search = globalThis.location?.search) {
     if (data?.project && typeof document !== "undefined") {
       document.title = `Meet Your Code — ${data.project}`;
     }
-    const teach = await loadTeach();
+    const { teach, at: teachAt } = await loadTeach();
     const changes = await loadChanges(search);
-    const redraw = createApp(root, data, teach, postTeacher, modeStore, changes, postLessonLog, loadLearning);
+    // Teaching asked for on the page (#9352); "From where I left off" only where a record of what was taught is kept.
+    // Notes name the commit the chart and its lessons came from, read with them, never a later server's (null when
+    // a restart fell between the two reads: then every note is refused and the page says reload).
+    const at = drawnAt(response) === teachAt ? teachAt : null;
+    const progress = await loadProgress();
+    const asked =
+      progress === undefined
+        ? {}
+        : progress.error || progress.at !== at
+          ? { progress: loadProgress, error: progress.error || STALE_PAGE }
+          : { progress: loadProgress, note: (id) => postNote(id, at), parts: progress.parts, at };
+    const redraw = createApp(root, data, teach, postTeacher, modeStore, changes, postLessonLog, loadLearning, asked);
     const ok = !teach?.error && !changes?.error;
     // A lesson drawn whole that shows new parts is noted as taught once seen, so the next one marks them (#9349).
     if (ok && changes && newParts(changes).length) noteTaught(root, changes, redraw);

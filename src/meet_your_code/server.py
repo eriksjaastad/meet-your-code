@@ -23,32 +23,49 @@ MAX_POST_BYTES = 64_000
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/latest.json`, `/teacher`, `/lesson-log` and `/taught` on localhost."""
+    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, `/latest.json`, `/teacher`, `/lesson-log` and `/taught` on localhost."""
 
-    def _write_json(self, status: int, body: dict | bytes) -> None:
-        """Write a JSON response with `status` and `Content-Type: application/json; charset=utf-8`."""
+    def _write_json(self, status: int, body: dict | bytes, drawn: bool = False) -> None:
+        """Write a JSON response with `status` and `Content-Type: application/json; charset=utf-8`; with `drawn`, an
+        `X-Meet-Your-Code-At` header naming the commit the overview shows, when there is one (#9352): the page sends it
+        back with each lesson it notes, so a page from before a restart on other code is never noted as taught."""
         raw = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+        at = self.drawn_at() if drawn else None
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if at:
+            self.send_header("X-Meet-Your-Code-At", at)
         self.end_headers()
         self.wfile.write(raw)
 
+    def drawn_at(self):
+        """The commit the overview shows (taught.drawn_commit), or None outside git or when git could not say."""
+        snap = self.server.git
+        if snap is None or "error" in snap or self.server.overview is None:
+            return None
+        try:
+            return taught.drawn_commit(snap, self.server.overview)
+        except PlanError:  # governance: allow-silent SF002: with no commit named, every note is refused and the page says so
+            return None
+
     def do_GET(self):
-        """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/latest.json`, `/events`, and allowlisted static assets."""
+        """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, `/latest.json`, `/events`, and allowlisted static assets."""
         # The request line as sent: self.path has leading slashes folded away.
         path = self.requestline.split()[1].partition("?")[0]
         if path == "/overview.json":
             if self.server.overview_json is None:
                 return self.send_error(404)
-            return self._write_json(200, self.server.overview_json)
+            return self._write_json(200, self.server.overview_json, drawn=True)
         if path == "/teach.json":
             if self.server.teach_json is None:
                 return self.send_error(404)
-            return self._write_json(200, self.server.teach_json)
+            return self._write_json(200, self.server.teach_json, drawn=True)
         if path == "/changes.json":
             return self.changes()
         if path == "/learning.json":
             return self.learning()
+        if path == "/taught.json":
+            return self.progress()
         if path == "/latest.json":
             return self.latest()
         if path == "/events":
@@ -187,8 +204,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._write_json(200, found)
 
     def taught(self):
-        """Note the parts the lesson `{"from", "to"}` taught as new, once its page shows it (#9349), in the record on
-        this computer that tells the next lesson what is already taught."""
+        """Note the parts the lesson `{"from", "to"}` taught as new, once its page shows it (#9349), or the one part
+        `{"part": id, "at": commit}` whose lesson was shown on a page drawn from `at` (#9352), in the record on this
+        computer that tells the next lesson what is already taught. 409 when `at` is not this server's code."""
         snap = self.server.git
         if snap is None or "error" in snap:  # a lesson needs the repository the overview was drawn from
             return self.send_error(404)
@@ -196,12 +214,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if data is None:
             return
         try:
-            result = taught.record(snap, self.server.overview, data.get("from"), data.get("to"))
+            if "part" in data:
+                result = taught.note(snap, self.server.overview, data["part"], data.get("at"))
+            else:
+                result = taught.record(snap, self.server.overview, data.get("from"), data.get("to"))
+        except learning.Stale as exc:
+            return self._write_json(409, {"error": str(exc)})
         except PlanError as exc:
             return self._write_json(400, {"error": str(exc)})
         except OSError as exc:
             return self._write_json(500, {"error": f"could not note what this lesson taught: {exc}"})
         return self._write_json(200, result)
+
+    def progress(self):
+        """Which parts are taught and unchanged since, against the code this overview shows (#9352): where
+        "from where I left off" starts. 404 outside git, 500 with git's reason when git could not be read."""
+        snap = self.server.git
+        if snap is None:
+            return self.send_error(404)
+        if "error" in snap:
+            return self._write_json(500, {"error": snap["error"]})
+        try:
+            found = taught.progress(snap, self.server.overview)
+        except PlanError as exc:
+            return self._write_json(500, {"error": str(exc)})
+        except OSError as exc:
+            return self._write_json(500, {"error": f"could not read what was taught before: {exc}"})
+        return self._write_json(200, found)
 
     def learning(self):
         """The "Am I learning?" view's facts (#9328): this repository's lines in the learning log, by week, and
@@ -310,7 +349,7 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 class OverviewServer(Server):
-    """Serve the component overview page, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, and POST `/teacher`, `/lesson-log` and `/taught` on localhost only."""
+    """Serve the component overview page, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, and POST `/teacher`, `/lesson-log` and `/taught` on localhost only."""
 
     def __init__(self, port, payload, teach_packet=None, teacher_connection=None, git=None):
         self.files = {

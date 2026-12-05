@@ -23,8 +23,11 @@ the file is fixed. Stop with Ctrl-C.
 `meet-your-code lessons on`, run in a git repository, opens its overview by
 itself after every merge there (git pull included) worth teaching; `lessons on
 --trigger commit` after every commit instead, and `--threshold big|behaviour|
-everything` sets which changes are worth it. `lessons status` says which is on,
-and `lessons off` stops it.
+everything` sets which changes are worth it. `--preset as-it-happens|
+finished-features|study-session` sets everything in one choice, and
+`--insistence quiet|background|reminder` and `--wording new|question` how a
+lesson reaches you (also on the overview page). `lessons status` says which is
+on, and `lessons off` stops it.
 
 The plan is ELK JSON (eclipse.org/elk, "JSON format"): boxes inside boxes, and
 arrows between them. A box shows its first label; a second label, if any, is

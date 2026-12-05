@@ -2070,22 +2070,29 @@ export const DOT_ICON =
   "data:image/svg+xml," +
   encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="#d9534f"/></svg>');
 
-/** `title` with "(n new) " in front while n lessons arrived unseen, and without it at 0. */
-export function markedTitle(title, n) {
-  const plain = String(title).replace(/^\(\d+ new\) /, "");
-  return n > 0 ? `(${n} new) ${plain}` : plain;
+/** `title` marked while n lessons wait unseen, and plain at 0: "(n new) " in front, or with `words` (the reminder's
+ * question, #9356) "(n) <words> · " so the question shows in the tab strip. Either earlier mark is dropped first. */
+export function markedTitle(title, n, words = "") {
+  let plain = String(title).replace(/^\(\d+ new\) /, "");
+  if (/^\(\d+\) /.test(plain) && plain.includes(" · ")) plain = plain.slice(plain.indexOf(" · ") + 3);
+  if (n <= 0) return plain;
+  return words ? `(${n}) ${words} · ${plain}` : `(${n} new) ${plain}`;
 }
 
 /** Ask `/latest.json` every `every` ms for the newest lesson range (#9347) and call `onNew(range)` when it differs
- * from the range on show (`shown`, "FROM..TO"). The range counts as shown only once `onNew` resolves true, so a
- * redraw that failed is tried again at the next ask. A 404 (no lessons for this folder) stops asking. */
-export function watchLatest(onNew, { shown = "", fetchFn = fetch, every = POLL_MS, later = setTimeout } = {}) {
+ * from the range on show (`shown`, "FROM..TO"; null on the plain overview, which takes the first answer as on show
+ * and follows only newer lessons). The range counts as shown only once `onNew` resolves true, so a redraw that
+ * failed is tried again at the next ask. `onAnswer(said)` gets every answer first: how insistent to be and any
+ * reminder (#9356). A 404 (no lessons for this folder) stops asking. */
+export function watchLatest(onNew, { shown = "", fetchFn = fetch, every = POLL_MS, later = setTimeout, onAnswer = () => {} } = {}) {
   async function tick() {
     try {
       const response = await fetchFn("/latest.json", { cache: "no-store" });
       if (response.status === 404) return;
       const said = response.ok ? await response.json() : null;
+      if (said) onAnswer(said);
       const key = said?.from && said?.to ? `${said.from}..${said.to}` : "";
+      if (shown === null && said) shown = key;
       if (key && key !== shown && (await onNew(said))) shown = key;
     } catch {
       // The server restarts for each new lesson, so a failed ask is expected: ask again next time.
@@ -2095,42 +2102,167 @@ export function watchLatest(onNew, { shown = "", fetchFn = fetch, every = POLL_M
   tick();
 }
 
+/** The reminder that stays at the top of a lesson tab until the lesson is opened or snoozed (#9356, insistence
+ * reminder), worded as chosen; empty when none waits. `told` is the newest /latest.json answer. */
+export function renderReminder(told) {
+  if (!told?.reminder) return "";
+  return `<div class="ov-reminder" role="status">
+      <span class="ov-reminder-words">${esc(told.words)}</span>
+      <button type="button" data-action="reminder-seen">Show me</button>
+      <button type="button" class="ov-skip" data-action="reminder-later">Later</button>
+    </div>`;
+}
+
 /** Keep a lesson tab on the newest lesson without taking focus (#9347): a new range is drawn in place, and while
  * the tab is not being looked at its title counts the new ones and its favicon gets a dot, both cleared on view.
- * `shown` is the range drawn ("" when the first draw failed, so it is drawn again). Closing the tab tells the server,
- * so the next lesson opens a tab again. */
+ * At insistence reminder (#9356) the marks and a reminder at the top stay, looked at or not, until "Show me" or
+ * "Later"; with the question wording the title asks it. `shown` is the range drawn ("" when the first draw failed,
+ * so it is drawn again; null on the plain overview). Closing the tab tells the server, so the next lesson opens a
+ * tab again. */
 function followLessons(root, shown) {
   const icon = document.querySelector('link[rel="icon"]');
   const plainIcon = icon?.getAttribute("href");
+  const banner = document.getElementById("reminder");
   let unseen = 0;
+  let told = {}; // the newest /latest.json answer
   const mark = () => {
-    document.title = markedTitle(document.title, unseen);
-    icon?.setAttribute("href", unseen ? DOT_ICON : plainIcon);
+    const n = told.reminder ? Math.max(unseen, 1) : unseen;
+    document.title = markedTitle(document.title, n, told.wording === "question" ? told.words : "");
+    icon?.setAttribute("href", n ? DOT_ICON : plainIcon);
+    if (banner) banner.innerHTML = renderReminder(told);
   };
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
     unseen = 0;
     mark();
   });
-  addEventListener("pagehide", () => navigator.sendBeacon?.("/latest.json"));
-  watchLatest(
-    async (range) => {
+  // Draw the lesson on `range` in place of whatever this tab shows; resolves to whether it drew whole on the page.
+  // Draws run one after another, so a poll's redraw and Show me never both replace the same root.
+  let drawing = Promise.resolve();
+  const show = (range) => {
+    const run = drawing.then(async () => {
       const search = `?${new URLSearchParams({ from: range.from, to: range.to })}`;
       history.replaceState(history.state, "", search);
       const drawn = await boot(root, search);
       root = drawn.root;
-      if (drawn.ok && document.hidden) unseen += 1;
+      return drawn.ok && root.isConnected !== false;
+    });
+    drawing = run.catch(() => false);
+    return run;
+  };
+  // "Show me" draws the reminder's own lesson first, from any view, and ends the reminder only once it is drawn.
+  let answering = false; // a second click while the first is in flight is dropped
+  banner?.addEventListener("click", async (event) => {
+    const action = event.target?.closest?.("[data-action]")?.getAttribute("data-action");
+    const waiting = told.reminder;
+    if (answering || !waiting || (action !== "reminder-seen" && action !== "reminder-later")) return;
+    answering = true;
+    try {
+      if (action === "reminder-seen" && !(await show(waiting))) return;
+      const reply = await postJson("/reminder", { action: action === "reminder-seen" ? "seen" : "later", ...waiting });
+      if (reply.error) return;
+      if (told.reminder === waiting) told = { ...told, reminder: null };
+      unseen = 0;
       mark();
-      return drawn.ok;
+      if (action === "reminder-seen") root.querySelector?.(".ov-changes")?.scrollIntoView?.({ block: "start" });
+    } finally {
+      answering = false;
+    }
+  });
+  addEventListener("pagehide", () => navigator.sendBeacon?.("/latest.json"));
+  watchLatest(
+    async (range) => {
+      const ok = await show(range);
+      if (ok && document.hidden) unseen += 1;
+      mark();
+      return ok;
     },
-    { shown },
+    {
+      shown,
+      onAnswer: (said) => {
+        told = said;
+        mark();
+      },
+    },
   );
+}
+
+// #9356: how lessons reach you, set on the page as with `lessons on`. The server keeps the settings and their words.
+export const SETTINGS_TITLE = "How lessons reach you";
+
+/** The settings panel: three presets, then fine-tuning for how insistent and what the reminder says. `s` is
+ * /settings.json; `asked` holds a change in flight (`pending`), the server's refusal (`error`), and whether
+ * Fine-tune is open (`fine`). */
+export function renderSettings(s, asked = {}) {
+  if (!s) return "";
+  if (!s.choices) {
+    return `<section class="ov-settings"><h2>${esc(SETTINGS_TITLE)}</h2><div class="ov-error">Could not read the lesson settings: ${esc(s.error || "no answer")}</div></section>`;
+  }
+  const choice = (action, value, label, on, about = "") =>
+    `<button type="button" class="ov-setting" data-action="${action}" data-value="${esc(value)}" aria-pressed="${on}"${asked.pending ? " disabled" : ""}>
+        <span class="ov-setting-name">${esc(label)}</span>${about ? `<span class="ov-setting-about">${esc(about)}</span>` : ""}
+      </button>`;
+  const presets = Object.entries(s.choices.presets)
+    .map(([key, p]) => choice("set-preset", key, p.name, Boolean(s.on && s.preset === key), p.about))
+    .join("");
+  const row = (action, field, options) =>
+    Object.entries(options).map(([key, label]) => choice(action, key, label, Boolean(s.on && s[field] === key))).join("");
+  const now = !s.on
+    ? "Lessons are off in this folder. Picking one turns them on."
+    : s.problem
+      ? `Lessons are set, but git will not run them: ${s.problem}`
+      : s.preset
+      ? `Now: ${s.choices.presets[s.preset].name}.`
+      : "Now: your own mix.";
+  return `<section class="ov-settings" aria-label="${esc(SETTINGS_TITLE)}">
+      <h2>${esc(SETTINGS_TITLE)}</h2>
+      <p class="ov-settings-now">${esc(now)}</p>
+      <div class="ov-settings-presets">${presets}</div>
+      <details class="ov-settings-fine"${asked.fine ? " open" : ""}>
+        <summary>Fine-tune</summary>
+        <h3>How insistent</h3><div class="ov-settings-row">${row("set-insistence", "insistence", s.choices.insistence)}</div>
+        <h3>The reminder says</h3><div class="ov-settings-row">${row("set-wording", "wording", s.choices.wordings)}</div>
+      </details>
+      ${asked.error ? `<div class="ov-error">${esc(asked.error)}</div>` : ""}
+    </section>`;
+}
+
+const SETTING_OF = { "set-preset": "preset", "set-insistence": "insistence", "set-wording": "wording" };
+
+/** Show the settings panel in `el` where this folder keeps lesson settings (/settings.json; none on a 404), and send
+ * each choice to the server, which turns lessons on with it as `lessons on` would. */
+export async function mountSettings(el, fetchFn = fetch, post = (body) => postJson("/settings", body)) {
+  let s = await getJson("/settings.json", fetchFn, true);
+  if (s === undefined) return;
+  let asked = {};
+  const draw = () => {
+    asked = { ...asked, fine: Boolean(el.querySelector?.(".ov-settings-fine")?.open) };
+    el.innerHTML = renderSettings(s, asked);
+  };
+  el.addEventListener("click", async (event) => {
+    const target = event.target?.closest?.("[data-action]");
+    const field = SETTING_OF[target?.getAttribute("data-action")];
+    if (!field || asked.pending) return;
+    asked = { ...asked, pending: true, error: null };
+    draw();
+    const reply = await post({ [field]: target.getAttribute("data-value") });
+    if (reply.error) asked = { ...asked, pending: false, error: reply.error };
+    else {
+      s = reply;
+      asked = { ...asked, pending: false };
+    }
+    draw();
+  });
+  draw();
 }
 
 if (typeof document !== "undefined" && typeof fetch === "function") {
   const root = document.getElementById("app");
   const query = new URLSearchParams(location.search);
-  // Only a lesson tab (opened on a range) follows new lessons; the plain overview stays as drawn.
+  // A lesson tab (opened on a range) and the plain overview both follow new lessons, so quiet lessons (#9356) mark
+  // whichever is open; the plain overview starts from the newest lesson so far, without redrawing it.
   const [from, to] = [query.get("from"), query.get("to")];
-  if (root) boot(root).then((drawn) => from && to && followLessons(drawn.root, drawn.ok ? `${from}..${to}` : ""));
+  if (root) boot(root).then((drawn) => followLessons(drawn.root, !(from && to) ? null : drawn.ok ? `${from}..${to}` : ""));
+  const settings = document.getElementById("lesson-settings");
+  if (settings) mountSettings(settings);
 }

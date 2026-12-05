@@ -48,6 +48,10 @@ import {
   DOT_ICON,
   markedTitle,
   watchLatest,
+  renderReminder,
+  renderSettings,
+  mountSettings,
+  SETTINGS_TITLE,
 } from "../src/meet_your_code/page/overview.js";
 
 function samplePythonData() {
@@ -2247,6 +2251,213 @@ test("an open lesson tab shows the next lesson in place and marks it until viewe
     writeFileSync(join(dir, "a.py"), source(4));
     const fourth = commit("feat: Return four");
     assert.match(open(third, fourth), /^http:\/\/127\.0\.0\.1:\d+\/\?from=/, "no tab is open now, so the browser is asked");
+  } finally {
+    await browser?.close();
+    try {
+      const pid = Number(readFileSync(join(dir, ".git", "meet-your-code-lessons.server"), "utf8").split(" ")[1]);
+      if (pid) process.kill(pid);
+    } catch {
+      // no server was started, or it already stopped
+    }
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// #9356: how insistent lessons are and what their reminder says.
+const QUESTION = "What's the code behind the change you just made?";
+
+test("markedTitle asks the reminder's question in the tab when the wording is a question, and drops either mark", () => {
+  const plain = "Meet Your Code — demo";
+  const asked = markedTitle(plain, 1, QUESTION);
+  assert.equal(asked, `(1) ${QUESTION} · ${plain}`);
+  assert.equal(markedTitle(asked, 2, QUESTION), `(2) ${QUESTION} · ${plain}`);
+  assert.equal(markedTitle(asked, 2), `(2 new) ${plain}`, "the wording changed back");
+  assert.equal(markedTitle(markedTitle(plain, 3), 1, QUESTION), asked);
+  assert.equal(markedTitle(asked, 0), plain);
+});
+
+test("watchLatest hands every answer to onAnswer, a new range or not", async () => {
+  const told = [];
+  let next;
+  const answers = [{ from: "a", to: "b", insistence: "quiet" }, { from: "a", to: "b", insistence: "reminder", reminder: { from: "a", to: "b" } }];
+  watchLatest(async () => true, {
+    shown: "a..b",
+    fetchFn: async () => (answers.length ? { status: 200, ok: true, json: async () => answers.shift() } : { status: 404, ok: false }),
+    later: (tick) => (next = tick),
+    onAnswer: (said) => told.push(said.insistence),
+  });
+  for (let i = 0; i < 4; i += 1) {
+    await new Promise((ok) => setImmediate(ok));
+    const tick = next;
+    next = undefined;
+    tick?.();
+  }
+  assert.deepEqual(told, ["quiet", "reminder"]);
+});
+
+test("on the plain overview watchLatest takes the newest lesson so far as on show and follows only newer ones", async () => {
+  const { seen } = await watched(null, [{ from: "a", to: "b" }, { from: "a", to: "b" }, { from: "b", to: "c" }, { status: 404 }]);
+  assert.deepEqual(seen, ["b..c"]);
+  const fresh = await watched(null, [{ from: null, to: null }, { from: "a", to: "b" }, { status: 404 }]);
+  assert.deepEqual(fresh.seen, ["a..b"], "a folder with no lesson yet follows its first");
+});
+
+test("the reminder shows its words with Show me and Later only while one waits", () => {
+  assert.equal(renderReminder({ words: QUESTION, reminder: null }), "");
+  assert.equal(renderReminder(undefined), "");
+  const html = renderReminder({ words: "<b>new</b>", reminder: { from: "a", to: "b" } });
+  assert.ok(html.includes("&lt;b&gt;new&lt;/b&gt;"));
+  assert.ok(html.includes('data-action="reminder-seen">Show me<'));
+  assert.ok(html.includes('data-action="reminder-later">Later<'));
+});
+
+function sampleSettings(over = {}) {
+  return {
+    on: true, preset: "finished-features", trigger: "merge", threshold: "behaviour", insistence: "background", wording: "new", review: "off", reminder: null,
+    choices: {
+      presets: {
+        "as-it-happens": { name: "As it happens", about: "After each commit." },
+        "finished-features": { name: "Finished features", about: "After each merge." },
+        "study-session": { name: "Study session", about: "No tab opens." },
+      },
+      insistence: { quiet: "Only mark the tab", background: "Open a tab in the background", reminder: "Keep a reminder until I look" },
+      wordings: { new: "Something new you haven't seen", question: QUESTION },
+    },
+    ...over,
+  };
+}
+
+test("the settings panel shows the presets, marks the one in force, and says when lessons are off or mixed", () => {
+  const on = renderSettings(sampleSettings());
+  assert.ok(on.includes(SETTINGS_TITLE));
+  assert.ok(on.includes("Now: Finished features."));
+  assert.ok(on.includes('data-value="finished-features" aria-pressed="true"'));
+  assert.ok(on.includes('data-value="study-session" aria-pressed="false"'));
+  assert.ok(on.includes('data-action="set-insistence" data-value="background" aria-pressed="true"'));
+  assert.ok(on.includes('data-action="set-wording" data-value="new" aria-pressed="true"'));
+  assert.ok(on.includes("Keep a reminder until I look") && on.includes("What&#39;s the code behind"));
+  const off = renderSettings(sampleSettings({ on: false, preset: null }));
+  assert.ok(off.includes("Lessons are off in this folder. Picking one turns them on."));
+  assert.ok(!off.includes('aria-pressed="true"'), "nothing is in force while off");
+  assert.ok(renderSettings(sampleSettings({ preset: null, insistence: "reminder" })).includes("Now: your own mix."));
+  assert.ok(renderSettings(sampleSettings(), { pending: true }).includes(" disabled"));
+  assert.ok(renderSettings(sampleSettings(), { error: "post-commit <exists>" }).includes("post-commit &lt;exists&gt;"));
+  assert.ok(renderSettings({ error: "boom" }).includes("Could not read the lesson settings: boom"));
+  assert.ok(renderSettings(sampleSettings({ problem: "post-merge is not executable" })).includes("Lessons are set, but git will not run them: post-merge is not executable"));
+  assert.equal(renderSettings(undefined), "");
+});
+
+test("mountSettings shows nothing without settings, sends a choice, redraws with the answer and says a refusal", async () => {
+  const { root: none } = fakeRoot();
+  await mountSettings(none, async () => ({ status: 404, ok: false, json: async () => ({}) }));
+  assert.equal(none.innerHTML, "");
+
+  const { root, click } = fakeRoot();
+  const sent = [];
+  const replies = [sampleSettings({ preset: "study-session", insistence: "quiet", review: "daily" }), { error: "refused: post-commit" }];
+  await mountSettings(root, async () => ({ status: 200, ok: true, json: async () => sampleSettings() }), async (body) => (sent.push(body), replies.shift()));
+  assert.ok(root.innerHTML.includes("Now: Finished features."));
+  await click({ "data-action": "set-preset", "data-value": "study-session" });
+  assert.deepEqual(sent, [{ preset: "study-session" }]);
+  assert.ok(root.innerHTML.includes("Now: Study session."));
+  await click({ "data-action": "set-wording", "data-value": "question" });
+  assert.deepEqual(sent[1], { wording: "question" });
+  assert.ok(root.innerHTML.includes("refused: post-commit"));
+  assert.ok(root.innerHTML.includes("Now: Study session."), "a refusal keeps what was in force");
+});
+
+// #9356 in a real browser: a preset picked on the page changes what the next lesson does. Study session, picked on the
+// plain overview: that tab is only marked and, closed, no tab opens. Then a reminder with the question: it stays when
+// the tab is looked at and after a reload, until Show me, which opens its lesson from a detail view.
+test("a preset chosen on the page changes how the next lesson reaches you", { timeout: 180_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "myc-insist-"));
+  const home = mkdtempSync(join(tmpdir(), "myc-home-"));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home };
+  delete env.MEET_YOUR_CODE_MODEL;
+  delete env.ASBUILT_MODEL;
+  const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
+  const open = (from, to) => execFileSync("uv", ["run", "-q", "meet-your-code", "lessons", "open", dir, from, to], { env, timeout: 90_000 }).toString();
+  // Each commit adds a function, which teaches at every preset's threshold (behaviour).
+  const source = (n) =>
+    `${Array.from({ length: n }, (_, i) => `def step${i + 1}():\n    return ${i + 1}\n\n`).join("")}def main():\n    return ${Array.from({ length: n }, (_, i) => `step${i + 1}()`).join(" + ")}\n\nif __name__ == "__main__":\n    main()\n`;
+  const shas = [];
+  const commit = (n) => {
+    writeFileSync(join(dir, "a.py"), source(n));
+    git("add", "-A");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", `feat: Step ${n}`);
+    shas[n] = git("rev-parse", "HEAD");
+    return shas[n];
+  };
+  git("init", "-q");
+  commit(1);
+  commit(2);
+  let browser;
+  try {
+    const url = open(shas[1], shas[2]).trim();
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/\?from=/);
+    browser = await chromium.launch({ args: ["--use-mock-keychain"] });
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.goto(new URL("/", url).href); // the plain overview, first use
+    await page.locator('[data-tab="group:scripts"]').waitFor({ timeout: 15_000 });
+    const settings = page.locator(".ov-settings");
+    await settings.getByText("Lessons are off in this folder.").waitFor({ timeout: 10_000 });
+    const title = await page.title();
+    const visible = (shown) =>
+      page.evaluate((shown) => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => !shown });
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (shown ? "visible" : "hidden") });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, shown);
+
+    // Study session: quiet marks only.
+    await page.locator('[data-action="set-preset"][data-value="study-session"]').click();
+    await settings.getByText("Now: Study session.").waitFor({ timeout: 10_000 });
+    assert.equal(await page.locator('[data-value="study-session"]').getAttribute("aria-pressed"), "true");
+    await visible(false);
+    await page.waitForResponse((r) => r.url().endsWith("/latest.json"), { timeout: 10_000 });
+    assert.match(open(shas[2], commit(3)), /the open lesson tab shows/);
+    await page.waitForFunction((t) => document.title === `(1 new) ${t}`, title, { timeout: 30_000 });
+    await page.locator(".ov-changes-commits li", { hasText: "feat: Step 3" }).waitFor({ timeout: 5_000 });
+    assert.equal(await page.locator(".ov-reminder").count(), 0, "no reminder at quiet");
+    await page.goto("about:blank"); // the tab closes
+    const polled = join(dir, ".git", "meet-your-code-lessons.polled");
+    for (let i = 0; i < 50 && statSync(polled).mtimeMs !== 0; i += 1) await new Promise((ok) => setTimeout(ok, 100));
+    const said = open(shas[3], commit(4));
+    assert.doesNotMatch(said, /^http/m, "quiet never opens a tab");
+    assert.match(said, /lessons are quiet here, so no tab opens/);
+
+    // Fine-tuned to a reminder worded as a question.
+    await page.goto(url);
+    await page.locator(".ov-changes-commits li", { hasText: "feat: Step 4" }).waitFor({ timeout: 30_000 });
+    await page.locator(".ov-settings-fine summary").click();
+    await page.locator('[data-action="set-insistence"][data-value="reminder"]').click();
+    await settings.getByText("Now: your own mix.").waitFor({ timeout: 10_000 });
+    await page.locator('[data-action="set-wording"][data-value="question"]').click();
+    await page.locator('[data-action="set-wording"][data-value="question"][aria-pressed="true"]').waitFor({ timeout: 10_000 });
+    assert.equal(await page.locator(".ov-settings-fine").getAttribute("open"), "", "Fine-tune stays open after a choice");
+    await visible(false);
+    await page.waitForResponse((r) => r.url().endsWith("/latest.json"), { timeout: 10_000 });
+    assert.match(open(shas[4], commit(5)), /the open lesson tab shows/);
+    const reminder = page.locator(".ov-reminder");
+    await reminder.getByText(QUESTION).waitFor({ timeout: 30_000 });
+    await page.waitForFunction((t) => document.title === `(1) What's the code behind the change you just made? · ${t}`, title, { timeout: 5_000 });
+    await visible(true);
+    assert.equal(await reminder.count(), 1, "looking at the tab does not end the reminder");
+    assert.match(await page.title(), /^\(1\) What's the code/);
+    await page.reload();
+    await reminder.getByText(QUESTION).waitFor({ timeout: 15_000 });
+    await page.locator('[data-tab="group:scripts"]').click(); // away from the lesson, into a detail view
+    await page.locator('[data-action="back"]').first().waitFor();
+    assert.equal(await page.locator(".ov-changes").count(), 0);
+    await reminder.getByRole("button", { name: "Show me" }).dblclick(); // two clicks overlap: one redraw, one end
+    await page.waitForFunction(() => !document.querySelector(".ov-reminder"), null, { timeout: 10_000 });
+    await page.locator(".ov-changes-commits li", { hasText: "feat: Step 5" }).waitFor({ timeout: 5_000 });
+    assert.equal(await page.title(), title);
+    assert.throws(() => statSync(join(dir, ".git", "meet-your-code-lessons.reminder")), "the reminder ended on the server too");
+    assert.deepEqual(errors, []);
   } finally {
     await browser?.close();
     try {

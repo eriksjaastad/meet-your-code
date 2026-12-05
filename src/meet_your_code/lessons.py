@@ -1,5 +1,6 @@
 """`meet-your-code lessons on|off|status`: open the project's overview after each merge or each commit (a git
-post-merge or post-commit hook, D-036, D-037), when the parser finds the change worth teaching (worth.py, #9355)."""
+post-merge or post-commit hook, D-036, D-037), when the parser finds the change worth teaching (worth.py, #9355),
+as insistently as insist.py says (#9356)."""
 
 import argparse
 import contextlib
@@ -19,7 +20,8 @@ from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-from meet_your_code import worth
+from meet_your_code import insist, worth
+from meet_your_code.insist import state_file as _state
 from meet_your_code.state import PlanError
 
 MARKER = "# meet-your-code lessons hook: `meet-your-code lessons off` removes it"
@@ -111,17 +113,44 @@ def _ours(path):
     return not path.is_symlink() and path.exists() and MARKER in path.read_text(errors="replace")
 
 
-def turn_on(cwd=".", trigger="merge", threshold=worth.DEFAULT):
-    """Turn lessons on with one trigger and a threshold, both saved in .git: write our hook for the trigger
-    (replacing an earlier one of ours, never one written by someone else), then remove our hook for the other."""
+class Refused(Exception):
+    """lessons on could not do what was asked; the message says why and what to do instead."""
+
+
+def turn_on(cwd=".", **asked):
+    """`lessons on`: the fields asked for (a preset, trigger, threshold, insistence, wording), the rest kept as saved."""
+    try:
+        print(f"meet-your-code: {choose(cwd, asked)}")
+    except Refused as exc:
+        return _fail(str(exc))
+    return 0
+
+
+def choose(cwd, asked):
+    """Turn lessons on with the fields `asked` (insist.resolve fills the rest) and say what is now on; Refused says why
+    not. The CLI and the local page's settings both come here, so a choice means the same from either."""
+    if hook_path(cwd) is None:
+        raise Refused("lessons on runs inside a git repository.")
+    saved = settings(cwd)
+    try:
+        values = insist.resolve({k: v for k, v in asked.items() if v is not None}, saved)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    if values["trigger"] not in TRIGGERS or values["threshold"] not in worth.THRESHOLDS:
+        raise Refused(f"trigger {values['trigger']!r} or threshold {values['threshold']!r} is not one this version has")
+    return install(cwd, values)
+
+
+def install(cwd, values):
+    """Write our hook for the trigger (replacing an earlier one of ours, never one written by someone else), remove
+    our hook for the other, then save every setting in .git; what is now on, or Refused."""
+    trigger = values["trigger"]
     path = hook_path(cwd, TRIGGERS[trigger])
-    if path is None:
-        return _fail("lessons on runs inside a git repository.")
     git_dir = _common_dir(cwd)
     line = " ".join(shlex.quote(part) for part in command())
     if path.is_symlink() or path.exists() and MARKER not in path.read_text(errors="replace"):
         start = "ORIG_HEAD" if trigger == "merge" else "HEAD^"
-        return _fail(
+        raise Refused(
             f"{path} already exists and was not written by Meet Your Code, so it was left alone.\n"
             "To have lessons too, add this line to it:\n"
             f'  {line} lessons open "$(git rev-parse --show-toplevel)" "$(git rev-parse {start})" "$(git rev-parse HEAD)" &'
@@ -131,20 +160,51 @@ def turn_on(cwd=".", trigger="merge", threshold=worth.DEFAULT):
     path.chmod(0o755)
     problem = _hook_problem(cwd, path)
     if problem:  # the trigger in force stays until the new one works
-        return _fail(f"wrote {path}, but {problem}\nThen run `meet-your-code lessons on --trigger {trigger}` again to check.")
+        raise Refused(f"wrote {path}, but {problem}\nThen run `meet-your-code lessons on --trigger {trigger}` again to check.")
     for other, name in TRIGGERS.items():
         other_path = hook_path(cwd, name)
         if other != trigger and _ours(other_path):  # one trigger at a time, so a change is taught once
             other_path.unlink()  # governance: allow-delete DS001: removes only a hook carrying our marker, which lessons on wrote and can rewrite
     stopped = _stop_watcher(git_dir)
     _state(git_dir, "trigger").write_text(f"{trigger}\n")
-    _state(git_dir, "threshold").write_text(f"{threshold}\n")
+    _state(git_dir, "threshold").write_text(f"{values['threshold']}\n")
+    insist.save(git_dir, values)
+    if values["insistence"] != "reminder":  # a reminder kept from before ends with the insistence that kept it
+        insist.end_reminder(_git(cwd, "rev-parse", "--absolute-git-dir"))
     after = "each merge here (git pull included)" if trigger == "merge" else "each commit here"
-    print(f"meet-your-code: lessons on, trigger {trigger}, threshold {threshold}. After {after} the overview opens "
-          f"when the change is worth teaching. Hook: {path}")
+    said = (f"lessons on, {describe(values)}. After {after}, a change worth teaching gets a lesson: "
+            f"{insist.INSISTENCE[values['insistence']].lower()}. Hook: {path}")
     if stopped:
-        print(f"meet-your-code: stopped the saved-edits watcher an older version started (process {stopped}).")
-    return 0
+        said += f"\nmeet-your-code: stopped the saved-edits watcher an older version started (process {stopped})."
+    return said
+
+
+def describe(values):
+    """The settings in force, in one line: the preset they match, then each field."""
+    preset = insist.preset_of(values)
+    name = f"preset {insist.PRESETS[preset]['name']}" if preset else "a custom mix"
+    return (f"trigger {values['trigger']}, threshold {values['threshold']}, insistence {values['insistence']}, "
+            f"wording {values['wording']}, review {values['review']} ({name})")
+
+
+def settings(cwd="."):
+    """Every setting in force here, whether lessons are on (`on`), the preset they match (None: off, or a custom mix),
+    the reminder waiting in this checkout, and why git would not run the hook (`problem`, None when it would).
+    The trigger is None while lessons are off."""
+    git_dir = _common_dir(cwd)
+    trigger = _saved_trigger(cwd, git_dir)
+    on = trigger in TRIGGERS
+    found = {"on": on, "trigger": trigger if on else None, "threshold": saved_threshold(git_dir), **insist.read(git_dir)}
+    found["preset"] = insist.preset_of(found) if on else None
+    found["reminder"] = insist.waiting(_git(cwd, "rev-parse", "--absolute-git-dir"), git_dir)
+    found["problem"] = _hook_problem(cwd, hook_path(cwd, TRIGGERS[trigger])) if on else None
+    return found
+
+
+def _saved_trigger(cwd, git_dir):
+    """The trigger word saved for this repository; a hook written before triggers were saved is the merge trigger."""
+    saved = _state(git_dir, "trigger")
+    return saved.read_text().strip() if saved.exists() else "merge" if _ours(hook_path(cwd)) else None
 
 
 def _hook_problem(cwd, path):
@@ -176,6 +236,7 @@ def turn_off(cwd="."):
     watcher = _stop_watcher(git_dir)
     for name in ("trigger", "threshold"):
         _state(git_dir, name).unlink(missing_ok=True)  # governance: allow-delete DS001: our own saved settings, which lessons on writes
+    insist.forget(git_dir, _git(cwd, "rev-parse", "--absolute-git-dir"))
     if watcher:
         print(f"meet-your-code: stopped the saved-edits watcher an older version started (process {watcher}).")
     removed, foreign = [], []
@@ -194,21 +255,25 @@ def turn_off(cwd="."):
 
 
 def status(cwd="."):
-    """Say whether lessons are on here, by which trigger and at which threshold; exit 1 when git would not run it."""
+    """Say whether lessons are on here and with which settings (and preset), and any reminder waiting; exit 1 when git
+    would not run the hook."""
     path = hook_path(cwd)
     if path is None:
         return _fail("lessons status runs inside a git repository.")
     git_dir = _common_dir(cwd)
-    saved = _state(git_dir, "trigger")
-    # A hook written before triggers were saved is the merge trigger.
-    trigger = saved.read_text().strip() if saved.exists() else "merge" if _ours(path) else None
+    trigger = _saved_trigger(cwd, git_dir)
     if trigger in TRIGGERS:
         hook = hook_path(cwd, TRIGGERS[trigger])
         problem = _hook_problem(cwd, hook)
         if problem:
             return _fail(f"lessons on, trigger {trigger}, but {problem}\n"
                          f"Run `meet-your-code lessons on --trigger {trigger}` to check again.")
-        print(f"meet-your-code: lessons on, trigger {trigger}, threshold {saved_threshold(git_dir)}. Hook: {hook}")
+        found = settings(cwd)
+        print(f"meet-your-code: lessons on, {describe(found)}. Hook: {hook}")
+        waiting = found["reminder"]
+        if waiting:
+            print(f"meet-your-code: a reminder waits on the lesson {waiting['from'][:12]}..{waiting['to'][:12]} until "
+                  "you open it or press Later in its tab.")
         return 0
     if trigger:  # "local", the saved-edits trigger an older version had (#9348), or a word we never wrote
         running = _watcher(git_dir)
@@ -231,11 +296,6 @@ def _common_dir(cwd):
     """The repository's own .git folder, shared by its worktrees as the hooks are, so the trigger saved
     there is the one in force from any of them."""
     return Path(_git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-
-
-def _state(git_dir, name):
-    """One of the files in .git where lessons keep this repository's state."""
-    return Path(git_dir) / f"meet-your-code-lessons.{name}"
 
 
 def _watcher(git_dir):
@@ -277,7 +337,7 @@ def check_and_open(root, start, end):
         if _superseded(root, end):
             print(f"meet-your-code: a newer lesson is already open; {end[:12]} is inside it", flush=True)
             return 0
-        return open_lesson(root, start, end)
+        return open_lesson(root, start, end, verdict=verdict)
     noted = worth.note_quiet(root, start, end, verdict, level)
     why = "; ".join(why for _, why in verdict["reasons"][:3]) or "no files changed"
     print(f"meet-your-code: no lesson at threshold {level}: {why}. Noted in {noted}", flush=True)
@@ -474,24 +534,37 @@ def _record_latest(git_dir, start, end):
     os.replace(part, path)
 
 
-def open_lesson(root, start, end, opener=_open_browser):
+def open_lesson(root, start, end, opener=_open_browser, verdict=None):
     """Serve `root`'s overview on its port and show it on the merge range start..end. A lesson tab already open
-    for this checkout picks the range up by itself, so the browser is asked only when none is (#9347). The range
-    is recorded once the server answers with the overview as it is after the merge, so the tab redraws from that."""
+    for this checkout picks the range up by itself, so the browser is asked only when none is (#9347), and never at
+    insistence quiet (#9356), where a lesson no tab shows goes in quiet.jsonl for the day's review with the parser's
+    `verdict`; at insistence reminder the lesson also keeps a reminder until it is opened or snoozed.
+    The range is recorded once the server answers with the overview as it is after the merge, so the tab redraws
+    from that."""
     try:
         lesson_url(0, start, end)  # only full commit ids, checked before anything starts
         root = Path(root)
         git_dir = _git(root, "rev-parse", "--absolute-git-dir")
         if git_dir is None:
             raise OSError(f"{root} is not a git repository")
+        settings_dir = _common_dir(root)
+        insistence = insist.read(settings_dir)["insistence"]
         before = _port_in(git_dir)
         port = _server_port(root)
         url = lesson_url(port, start, end)
+        if insistence == "reminder":  # before the range, so a tab that picks the range up finds its reminder too
+            insist.remind(git_dir, start, end)
         _record_latest(git_dir, start, end)
         # Asked after the restart, so a tab closed meanwhile counts as closed; an open tab still asks the old
         # port, so a server that had to move to another one needs a new tab.
         if port == before and _watched(git_dir):
             print(f"meet-your-code: the open lesson tab shows {url} by itself", flush=True)
+        elif insistence == "quiet":
+            verdict = verdict or {"weight": "", "reasons": []}
+            waits = {**verdict, "reasons": [("", insist.QUIETED), *verdict["reasons"]]}
+            noted = worth.note_quiet(root, start, end, waits, saved_threshold(settings_dir))
+            print(f"meet-your-code: lessons are quiet here, so no tab opens; the lesson waits at {url} and in {noted}",
+                  flush=True)
         else:
             opener(url)
     except (OSError, ValueError) as exc:
@@ -511,27 +584,46 @@ def main(argv):
         description="Open a lesson on the changes in this git repository after every merge or commit worth teaching.",
     )
     actions = parser.add_subparsers(dest="action", required=True)
-    on = actions.add_parser("on", help="turn lessons on in this repository, with one trigger")
+    on = actions.add_parser(
+        "on", help="turn lessons on in this repository; a setting not given keeps its saved value, else the preset's",
+    )
     on.add_argument(
-        "--trigger", choices=tuple(TRIGGERS), default="merge",
+        "--preset", choices=tuple(insist.PRESETS),
+        help="one choice that sets everything: " + "; ".join(
+            f"{key} ({', '.join(p[f] for f in insist.FIELDS)})" for key, p in insist.PRESETS.items()
+        ) + f". {insist.DEFAULT_PRESET} is the default",
+    )
+    on.add_argument(
+        "--trigger", choices=tuple(TRIGGERS),
         help="merge (default): after a merge reaches this checkout (git pull included), by a post-merge hook; "
         "commit: after each commit here, by a post-commit hook",
     )
     on.add_argument(
-        "--threshold", choices=worth.THRESHOLDS, default=worth.DEFAULT,
+        "--insistence", choices=tuple(insist.INSISTENCE),
+        help="quiet: only mark an open lesson tab (title count and favicon dot), never open one; background (default): "
+        "also open a tab in the background; reminder: also keep a reminder in the tab until the lesson is opened or "
+        "snoozed",
+    )
+    on.add_argument(
+        "--wording", choices=tuple(insist.WORDINGS),
+        help="what the reminder says: " + "; ".join(f"{k}: {v!r}" for k, v in insist.WORDINGS.items()),
+    )
+    on.add_argument(
+        "--threshold", choices=worth.THRESHOLDS,
         help="which changes open a lesson: big (a new part, page, route or command, or login, secrets or user input), "
         "behaviour (default: also a new function, changed calls between parts, a new package or service, a new failure "
         "path), everything (any change to code the chart draws); tests, docs and config never do",
     )
     actions.add_parser("off", help="remove the hook, if Meet Your Code wrote it")
-    actions.add_parser("status", help="say whether lessons are on here, by which trigger and at which threshold")
+    actions.add_parser("status", help="say whether lessons are on here, with which settings, and any reminder waiting")
     shown = actions.add_parser("open", help="what the hooks run: open the range FROM..TO of ROOT if worth teaching")
     for name in ("root", "start", "end"):
         shown.add_argument(name)
     args = parser.parse_args(argv)
     try:
         if args.action == "on":
-            return turn_on(trigger=args.trigger, threshold=args.threshold)
+            return turn_on(preset=args.preset, trigger=args.trigger, threshold=args.threshold,
+                           insistence=args.insistence, wording=args.wording)
         if args.action == "off":
             return turn_off()
         if args.action == "status":

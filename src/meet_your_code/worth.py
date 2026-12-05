@@ -43,7 +43,7 @@ _STYLES = {".css", ".scss", ".sass", ".less"}
 _PAGES = {".html", ".htm"}
 _LOCKS = {"uv.lock", "poetry.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Pipfile.lock"}
 _TEST_DIRS = {"tests", "test", "__tests__", "spec"}
-_ROUTE_VERBS = {"route", "get", "post", "put", "patch", "delete", "all", "api_route", "websocket", "add_url_rule"}
+_ROUTE_VERBS = {"route", "get", "post", "put", "patch", "delete", "all", "api_route", "websocket", "add_url_rule", "add_api_route", "add_route"}
 # An import of one of these is login or payments code: a new one, or a change to a function using it, is big.
 _SENSITIVE = (
     "stripe", "paypal", "braintree", "square", "jwt", "jose", "jsonwebtoken", "passlib", "bcrypt", "argon2",
@@ -65,6 +65,12 @@ _NODE_BUILTINS = {
     "process", "querystring", "readline", "stream", "timers", "url", "util", "worker_threads", "zlib",
 }
 _URL = re.compile(r"https?://([A-Za-z0-9.-]+)")
+
+
+def _address(text):
+    """The scheme and host of a string that is one web address and nothing else ("" for prose), for fullmatch."""
+    match = re.fullmatch(r"\s*(https?://[A-Za-z0-9.-]+)(?::\d+)?(?:[/?#]\S*)?\s*", text)
+    return match.group(1) if match else ""
 # Addresses that are not a service the code talks to: this computer, examples, XML namespaces.
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "example.com", "example.org", "www.w3.org"}
 
@@ -193,7 +199,7 @@ def _py_route(call, file_name, decorator):
         return None
     if verb in ("path", "re_path") and PurePosixPath(file_name).name == "urls.py":
         return f"PATH /{path.lstrip('^/')}"
-    if not (decorator or verb == "add_url_rule") or verb not in _ROUTE_VERBS or "." not in callee or not path.startswith("/"):
+    if not (decorator or verb.startswith("add_")) or verb not in _ROUTE_VERBS or "." not in callee or not path.startswith("/"):
         return None
     methods = next((kw.value for kw in call.keywords if kw.arg == "methods"), None)
     listed = sorted(_strings(methods)) if methods is not None else []
@@ -265,10 +271,16 @@ class _PythonFacts(ast.NodeVisitor):
                     self.facts["hosts"].update(_URL.findall(text))
         self.generic_visit(node)
 
-    def visit_Assign(self, node):  # API_URL = "https://...": a constant a call may use
-        for text in _strings(node.value):
-            self.facts["hosts"].update(_URL.findall(text))
+    def visit_Assign(self, node):  # API_URL = "https://...": a constant a call may use (a whole address, not prose)
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and _address(node.value.value):
+            self.facts["hosts"].update(_URL.findall(node.value.value))
         self.generic_visit(node)
+
+    def visit_AnnAssign(self, node):
+        if node.value is not None:
+            self.visit_Assign(node)
+        else:
+            self.generic_visit(node)
 
     def _fail(self, node, how):
         guard = self.guards[-1] if self.guards else ""
@@ -403,8 +415,8 @@ def _js_guard(node):
 
 def _js_receiver_routes(callee):
     """Whether a member call's object is named like a web app or router (app, router, api, server, ...Router)."""
-    receiver = "".join(javascript._word(callee.child_by_field_name("object")).split())
-    return bool(re.fullmatch(r"(app|api|server|router|routes|route|r|\w*Router|\w*router|\w*App)", receiver))
+    receiver = "".join(javascript._word(callee.child_by_field_name("object")).split()).rsplit(".", 1)[-1]  # this.router
+    return bool(re.fullmatch(r"(app|api|server|router|routes|route|r|fastify|hono|express|\w*(Router|router|App|Routes|routes))", receiver))
 
 
 def _javascript(name, text):
@@ -457,8 +469,9 @@ def _javascript(name, text):
             shown = spelled.startswith("console.") or _DISPLAY.search(spelled.rsplit(".", 1)[-1])
             held = node.child_by_field_name("value" if node.type == "variable_declarator" else "arguments")
             for part in javascript._walk(held, True) if held is not None and not shown else ():
-                if part.type == "string_fragment":
-                    facts["hosts"].update(_URL.findall(part.text.decode("utf-8", "replace")))
+                text = part.text.decode("utf-8", "replace") if part.type == "string_fragment" else ""
+                if text and (node.type != "variable_declarator" or _address(text)):
+                    facts["hosts"].update(_URL.findall(text))
         if node.type == "throw_statement":
             thrown = node.named_children[0] if node.named_children else None
             made = thrown.child_by_field_name("constructor") if thrown is not None and thrown.type == "new_expression" else thrown
@@ -532,11 +545,19 @@ def _renames(old, new):
 
 
 def _stem(module):
-    """The file name (no folder, no suffix) an import of `module` reaches: "a" for "a", ".a", "pkg.a" or "./a.js"."""
-    last = re.split(r"[./]", module.strip("./"))
-    if module.endswith((".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs")) and len(last) > 1:
-        last = last[:-1]
-    return last[-1] if last else ""
+    """The last name in an import's path: "a" for "a", ".a", "pkg.a", "./a" or "./a.js"; "foo.service" for
+    "./foo.service"; "utils" for "./utils" (whose file may be utils/index.js)."""
+    if "/" in module:  # a JavaScript path: its last segment, less a code file's suffix
+        last = module.rstrip("/").rsplit("/", 1)[-1]
+        suffix = PurePosixPath(last).suffix
+        return last[: -len(suffix)] if suffix in javascript.PARSERS else last
+    return module.strip(".").rsplit(".", 1)[-1]  # a Python module
+
+
+def _file_stems(path):
+    """The names an import may reach `path` by: its stem, and its folder's name for an index.js or __init__.py."""
+    path = PurePosixPath(path)
+    return {path.stem, path.parent.name} if path.stem in ("index", "__init__") else {path.stem}
 
 
 def _between_parts(facts, local, own_renames, renamed):
@@ -755,7 +776,8 @@ def classify(root, start, end):
         renamed = {}
         for path, old, new in code:
             for new_name, old_name in _renames(old or _empty(), new).items():
-                renamed[(PurePosixPath(path).stem, new_name.rsplit(".", 1)[-1])] = old_name.rsplit(".", 1)[-1]
+                for stem in _file_stems(path):
+                    renamed[(stem, new_name.rsplit(".", 1)[-1])] = old_name.rsplit(".", 1)[-1]
         for path, old, new in code:
             reasons.extend(_compare(path, old, new, local, known, renamed))
     weights = {weight for weight, _ in reasons}

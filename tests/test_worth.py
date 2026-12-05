@@ -285,6 +285,46 @@ class VerifyCasesTest(WorthCase):
         self.assertVerdict({}, "big", "new part: helper.py")
 
 
+class PostVerifyReviewTest(WorthCase):
+    """The fresh code-reviewer on 8e5d5b4."""
+
+    def test_a_rename_in_an_index_init_or_dotted_file_with_its_callers_is_a_rename(self):
+        for lib, importer, spec in (
+            ("utils/index.js", "app2.js", "./utils"), ("foo.service.ts", "app3.ts", "./foo.service"),
+        ):
+            with self.subTest(lib=lib):
+                (self.root / lib).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / lib).write_text("export function f() {\n  return 1;\n}\n")
+                (self.root / importer).write_text(f'import {{ f }} from "{spec}";\nexport function go() {{\n  return f();\n}}\n')
+                base, self.base = self.base, commit(self.root, "lib")
+                verdict = self.change({lib: "export function g() {\n  return 1;\n}\n",
+                                       importer: f'import {{ g }} from "{spec}";\nexport function go() {{\n  return g();\n}}\n'})
+                self.assertEqual(verdict["weight"], "code", verdict["reasons"])
+                self.base = base
+                git(self.root, "reset", "-q", "--hard", base)
+        (self.root / "pkg").mkdir()
+        (self.root / "pkg" / "__init__.py").write_text("def f():\n    return 1\n")
+        (self.root / "use_pkg.py").write_text("from pkg import f\n\n\ndef go():\n    return f()\n")
+        self.base = commit(self.root, "pkg")
+        verdict = self.change({"pkg/__init__.py": "def g():\n    return 1\n", "use_pkg.py": "from pkg import g\n\n\ndef go():\n    return g()\n"})
+        self.assertEqual(verdict["weight"], "code", verdict["reasons"])
+
+    def test_more_route_receivers_and_registrations(self):
+        for line in ("fastify.get('/x', h);", "this.router.get('/x', h);", "userRoutes.post('/x', h);"):
+            with self.subTest(line=line):
+                verdict = self.change({"greet.js": "export function greet(w) {\n  return w;\n}\n" + line + "\n"})
+                self.assertEqual(verdict["weight"], "big", verdict["reasons"])
+        self.assertVerdict({"app.py": APP + "\napp.add_api_route('/items', index)\n"}, "big", "new route: ADD_API_ROUTE /items in app.py")
+
+    def test_an_assigned_help_text_with_an_address_is_copy_and_an_address_constant_is_a_service(self):
+        for name, text in (("helpers.py", HELPERS + "\nHELP = 'See https://docs.example.org/guide'\n"),
+                           ("greet.js", "export function greet(w) {\n  return w;\n}\nconst HELP = 'See https://docs.example.org/guide';\n")):
+            with self.subTest(name=name):
+                self.assertNotIn("new outside service", " ".join(w for _, w in self.change({name: text})["reasons"]))
+        self.assertVerdict({"helpers.py": HELPERS + "\nAPI: str = 'https://api.example.net/v2'\n"}, "behaviour",
+                           "new outside service: api.example.net in helpers.py")
+
+
 class ThresholdTest(WorthCase):
     def test_each_threshold(self):
         cases = {

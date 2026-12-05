@@ -234,10 +234,11 @@ class ChangesServerTest(MergeCase):
         latest = self.root / ".git" / "meet-your-code-lessons.latest"
         polled = self.root / ".git" / "meet-your-code-lessons.polled"
         status, body = self.get(server, "/latest.json")
-        self.assertEqual((status, json.loads(body)), (200, {"from": None, "to": None}))
+        self.assertEqual((status, json.loads(body)["from"]), (200, None))
         latest.write_text(f"{self.start} {self.end}\n")
         os.utime(polled, (1, 1))
-        self.assertEqual(json.loads(self.get(server, "/latest.json")[1]), {"from": self.start, "to": self.end})
+        told = {"insistence": "background", "wording": "new", "review": "off", "words": "Something new you haven't seen", "reminder": None}
+        self.assertEqual(json.loads(self.get(server, "/latest.json")[1]), {"from": self.start, "to": self.end, **told})
         self.assertLess(time.time() - polled.stat().st_mtime, 5)
         conn = http.client.HTTPConnection(*server.server_address, timeout=10)
         self.addCleanup(conn.close)

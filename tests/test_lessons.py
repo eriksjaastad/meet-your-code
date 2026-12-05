@@ -450,7 +450,8 @@ class CommitTriggerTest(unittest.TestCase):
 
     def test_the_threshold_is_saved_and_decides(self):
         self.assertEqual(self.cli("on", "--trigger", "commit", "--threshold", "everything")[0], 0)
-        self.assertEqual(self.cli("status"), (0, f"meet-your-code: lessons on, trigger commit, threshold everything. Hook: {self.git_dir / 'hooks' / 'post-commit'}\n"))
+        self.assertEqual(self.cli("status"), (0, "meet-your-code: lessons on, trigger commit, threshold everything, insistence "
+                                              f"background, wording new, review off (a custom mix). Hook: {self.git_dir / 'hooks' / 'post-commit'}\n"))
         start, end, log = self.commit("app.py", "def a():\n    return 2\n", "fix: two")  # a changed value: code, not behaviour
         self.assertEqual(log, f"http://127.0.0.1:9123/?from={start}&to={end}\n")
         self.assertEqual(self.cli("on", "--trigger", "commit", "--threshold", "big")[0], 0)

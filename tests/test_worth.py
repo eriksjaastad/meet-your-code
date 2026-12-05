@@ -323,6 +323,11 @@ class PostVerifyReviewTest(WorthCase):
                 self.assertNotIn("new outside service", " ".join(w for _, w in self.change({name: text})["reasons"]))
         self.assertVerdict({"helpers.py": HELPERS + "\nAPI: str = 'https://api.example.net/v2'\n"}, "behaviour",
                            "new outside service: api.example.net in helpers.py")
+        for value in ("{'pay': 'https://api.foo.com/v1'}", "f'https://api.foo.com/{shared}'", "['https://api.foo.com/v1']",
+                      "'https://api.foo.com' + '/v1'"):
+            with self.subTest(value=value):
+                self.assertIn("new outside service: api.foo.com in helpers.py",
+                              [w for _, w in self.change({"helpers.py": HELPERS + f"\nU = {value}\n"})["reasons"]])
 
 
 class ThresholdTest(WorthCase):

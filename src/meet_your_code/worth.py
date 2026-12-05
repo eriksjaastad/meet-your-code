@@ -272,8 +272,9 @@ class _PythonFacts(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Assign(self, node):  # API_URL = "https://...": a constant a call may use (a whole address, not prose)
-        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and _address(node.value.value):
-            self.facts["hosts"].update(_URL.findall(node.value.value))
+        for text in _strings(node.value):  # each string of a dict, list, f-string or sum, as in JavaScript
+            if _address(text):
+                self.facts["hosts"].update(_URL.findall(text))
         self.generic_visit(node)
 
     def visit_AnnAssign(self, node):

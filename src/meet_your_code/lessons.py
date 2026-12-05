@@ -274,11 +274,25 @@ def check_and_open(root, start, end):
         print(f"meet-your-code: could not tell whether this change is worth teaching ({exc}); opening it", flush=True)
         return open_lesson(root, start, end)
     if worth.teaches(verdict, level):
+        if _superseded(root, end):
+            print(f"meet-your-code: a newer lesson is already open; {end[:12]} is inside it", flush=True)
+            return 0
         return open_lesson(root, start, end)
     noted = worth.note_quiet(root, start, end, verdict, level)
     why = "; ".join(why for _, why in verdict["reasons"][:3]) or "no files changed"
     print(f"meet-your-code: no lesson at threshold {level}: {why}. Noted in {noted}", flush=True)
     return 0
+
+
+def _superseded(root, end):
+    """Whether the newest lesson recorded for this checkout already reaches past `end`: two quick commits are judged
+    in the background, and the earlier one finishing last must not replace the later one's lesson."""
+    git_dir = _git(root, "rev-parse", "--absolute-git-dir")
+    try:
+        _, latest = latest_file(git_dir).read_text().split()
+    except (OSError, ValueError, TypeError):  # governance: allow-silent SF002: no readable record means no newer lesson
+        return False
+    return latest != end and _git(root, "merge-base", "--is-ancestor", end, latest) is not None
 
 
 def lesson_url(port, start, end):

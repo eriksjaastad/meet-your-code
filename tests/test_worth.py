@@ -55,7 +55,10 @@ def pay():
 def token(text):
     return jwt.decode(text, os.environ["SECRET"], algorithms=["HS256"])
 '''
-WIDGET_JS = "export class Widget {\n  draw() {\n    return 1;\n  }\n}\n"
+SVC = 'API_URL = "https://one.example.net/v1"\n\n\ndef fetch(get):\n    return get(API_URL)\n'
+CJS = "exports.a = function () {\n  return 1;\n};\n"
+USES_JS = 'import * as lib from "./greet.js";\nexport function go() {\n  return lib.greet(1);\n}\n'
+WIDGET_JS ="export class Widget {\n  draw() {\n    return 1;\n  }\n}\n"
 JOBS = '''\
 from a_mod import run
 
@@ -82,7 +85,8 @@ class WorthCase(unittest.TestCase):
             "tests/test_app.py": "def test_x():\n    assert True\n",
             "pyproject.toml": '[project]\nname = "demo"\ndependencies = ["flask"]\n',
             "auth.py": AUTH, "widget.js": WIDGET_JS, "jobs.py": JOBS,
-            "a_mod.py": "def run():\n    return 'a'\n", "b_mod.py": "def run():\n    return 'b'\n",
+            "a_mod.py": "def run():\n    return 'a'\n", "b_mod.py": "def run():\n    return 'b'\n\n\ndef start():\n    return 'B'\n",
+            "svc.py": SVC, "cjs.js": CJS, "uses.js": USES_JS, "tests/helper.py": "def make():\n    return 1\n",
         }
         for name, text in files.items():
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -233,6 +237,52 @@ class ReviewCasesTest(WorthCase):
 
     def test_a_test_fixtures_manifest_is_a_test(self):
         self.assertVerdict({"tests/fixtures/package.json": '{"dependencies": {"left-pad": "1"}}'}, "", "tests only: tests/fixtures/package.json")
+
+
+class VerifyCasesTest(WorthCase):
+    """Codex's verify round on PR #96: regressions and cases still open after round 1."""
+
+    def test_aliased_and_module_level_secret_reads(self):
+        aliased = "import os as system\n" + HELPERS + "\n\ndef key():\n    return system.getenv('KEY')\n"
+        self.assertVerdict({"helpers.py": aliased}, "big", "helpers.py now reads a secret or setting from the environment: os.getenv[KEY]")
+        renamed = "from os import getenv as get\n" + HELPERS + "\n\ndef key():\n    return get('KEY')\n"
+        self.assertVerdict({"helpers.py": renamed}, "big", "helpers.py now reads a secret or setting from the environment: os.getenv[KEY]")
+        client = AUTH + '\nCLIENT = stripe.StripeClient("sk_test")\n'
+        self.assertVerdict({"auth.py": client}, "big", "changed code that handles login, secrets or user input: code outside any function in auth.py")
+
+    def test_a_constant_address_change_is_a_new_service_and_printed_help_is_not(self):
+        self.assertVerdict({"svc.py": SVC.replace("one.example.net", "two.example.net")}, "behaviour", "new outside service: two.example.net in svc.py")
+        helped = HELPERS.replace("    return 'y'\n", "    print('see https://docs.python.org/3/')\n    return 'y'\n")
+        self.assertEqual(self.change({"helpers.py": helped})["weight"], "code")
+
+    def test_a_rename_elsewhere_does_not_hide_a_real_rewiring(self):
+        verdict = self.change({"a_mod.py": "def start():\n    return 'a'\n", "jobs.py": JOBS.replace("from a_mod import run", "from b_mod import start").replace("run()", "start()")})
+        self.assertIn("calls between parts changed: a_mod:run, b_mod:start in jobs.py", [w for _, w in verdict["reasons"]])
+        self.assertVerdict({"uses.js": USES_JS.replace("lib.greet", "lib . greet")}, "code", "comments or formatting only: uses.js")
+
+    def test_commonjs_functions(self):
+        self.assertVerdict({"cjs.js": CJS + "exports.b = function () {\n  return 2;\n};\n"}, "behaviour", "new function: b in cjs.js")
+        self.assertVerdict({"cjs.js": CJS + "module.exports = { c: function () {\n  return 3;\n} };\n"}, "behaviour", "new function: c in cjs.js")
+
+    def test_lookups_are_not_routes_and_keyword_rules_are(self):
+        for files in ({"helpers.py": HELPERS + "\n\ndef find(look):\n    return look.get('/key')\n"},
+                      {"greet.js": 'const m = new Map();\nexport function greet(w) {\n  return m.get("/key") || w;\n}\n'}):
+            reasons = [w for _, w in self.change(files)["reasons"]]
+            self.assertFalse([w for w in reasons if w.startswith("new route")], reasons)
+        refund = AUTH + '\n\n@app.route(rule="/refund")\ndef refund():\n    return "no"\n'
+        self.assertVerdict({"auth.py": refund}, "big", "new route: ROUTE /refund in auth.py")
+
+    def test_failure_conditions_and_assertions(self):
+        self.assertVerdict({"jobs.py": JOBS.replace("    if run():", "    if not run():")}, "behaviour",
+                           "new failure path (raise/throw or except/catch) in nightly (jobs.py)")
+        self.assertVerdict({"jobs.py": JOBS.replace("a failed", "a broke")}, "code", "wording only: jobs.py")
+        self.assertVerdict({"jobs.py": JOBS.replace("    return 7\n", "    assert run()\n    return 7\n")}, "behaviour",
+                           "new failure path (raise/throw or except/catch) in weekly (jobs.py)")
+
+    def test_tests_by_name_and_a_test_moved_into_the_code(self):
+        self.assertVerdict({"app_test.js": "test('x', () => {});\n"}, "", "tests only: app_test.js")
+        (self.root / "tests" / "helper.py").rename(self.root / "helper.py")
+        self.assertVerdict({}, "big", "new part: helper.py")
 
 
 class ThresholdTest(WorthCase):

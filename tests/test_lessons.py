@@ -565,6 +565,29 @@ class CheckAndOpenTest(unittest.TestCase):
         opened.assert_called_once_with("/r", A, B)
         self.assertIn("could not tell whether this change is worth teaching (git diff failed)", out.getvalue())
 
+    def test_an_earlier_commit_judged_last_does_not_replace_the_newer_lesson(self):
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, GIT_ENV))
+        git(repo, "init", "-q")
+        shas = []
+        for n in range(3):
+            (repo / "a.py").write_text(f"def a{n}():\n    return {n}\n")
+            git(repo, "add", "a.py")
+            git(repo, *COMMIT, "-m", str(n))
+            shas.append(head(repo))
+        (repo / ".git" / "meet-your-code-lessons.latest").write_text(f"{shas[1]} {shas[2]}\n")  # the later commit's lesson
+        teach = {"weight": "behaviour", "reasons": [("behaviour", "new function")]}
+        with (
+            mock.patch.object(lessons.worth, "classify", return_value=teach),
+            mock.patch.object(lessons, "open_lesson", return_value=0) as opened,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(lessons.check_and_open(repo, shas[0], shas[1]), 0)
+            opened.assert_not_called()
+            self.assertIn("a newer lesson is already open", out.getvalue())
+            self.assertEqual(lessons.check_and_open(repo, shas[1], shas[2]), 0)  # the newest itself still opens
+            opened.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

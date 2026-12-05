@@ -25,13 +25,28 @@ MAX_POST_BYTES = 64_000
 class Handler(http.server.BaseHTTPRequestHandler):
     """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, `/latest.json`, `/teacher`, `/lesson-log` and `/taught` on localhost."""
 
-    def _write_json(self, status: int, body: dict | bytes) -> None:
-        """Write a JSON response with `status` and `Content-Type: application/json; charset=utf-8`."""
+    def _write_json(self, status: int, body: dict | bytes, drawn: bool = False) -> None:
+        """Write a JSON response with `status` and `Content-Type: application/json; charset=utf-8`; with `drawn`, an
+        `X-Meet-Your-Code-At` header naming the commit the overview shows, when there is one (#9352): the page sends it
+        back with each lesson it notes, so a page from before a restart on other code is never noted as taught."""
         raw = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+        at = self.drawn_at() if drawn else None
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if at:
+            self.send_header("X-Meet-Your-Code-At", at)
         self.end_headers()
         self.wfile.write(raw)
+
+    def drawn_at(self):
+        """The commit the overview shows (taught.drawn_commit), or None outside git or when git could not say."""
+        snap = self.server.git
+        if snap is None or "error" in snap or self.server.overview is None:
+            return None
+        try:
+            return taught.drawn_commit(snap, self.server.overview)
+        except PlanError:  # governance: allow-silent SF002: with no commit named, every note is refused and the page says so
+            return None
 
     def do_GET(self):
         """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, `/latest.json`, `/events`, and allowlisted static assets."""
@@ -40,11 +55,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/overview.json":
             if self.server.overview_json is None:
                 return self.send_error(404)
-            return self._write_json(200, self.server.overview_json)
+            return self._write_json(200, self.server.overview_json, drawn=True)
         if path == "/teach.json":
             if self.server.teach_json is None:
                 return self.send_error(404)
-            return self._write_json(200, self.server.teach_json)
+            return self._write_json(200, self.server.teach_json, drawn=True)
         if path == "/changes.json":
             return self.changes()
         if path == "/learning.json":

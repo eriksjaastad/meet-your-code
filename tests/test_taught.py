@@ -206,6 +206,24 @@ class TaughtServerTest(TaughtCase):
         self.assertEqual(self.ask(outside, "GET", "/taught.json")[0], 404)
         self.assertEqual(self.ask(outside, "POST", "/taught", {"part": "shared:python:helpers.py"})[0], 404)
 
+    def test_the_chart_and_its_lessons_name_the_commit_they_show(self):
+        def at(server, path):
+            conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+            self.addCleanup(conn.close)
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            resp.read()
+            return resp.getheader("X-Meet-Your-Code-At")
+
+        server = self.serve(self.snap, self.payload)
+        self.assertEqual((at(server, "/overview.json"), at(server, "/teach.json")), (self.end, self.end))
+        (self.root / "beta.py").write_text("from helpers import shared\n\ndef main():\n    return shared() + 90000\n")
+        snap, payload = changes.snapshot(self.root), overview.build(self.root)
+        saved = self.serve(snap, payload)
+        self.assertEqual(at(saved, "/teach.json"), taught.progress(snap, payload)["at"])
+        self.assertNotEqual(at(saved, "/teach.json"), self.end)
+        self.assertIsNone(at(self.serve(None, self.payload), "/overview.json"))
+
     def test_taught_is_refused_without_json_or_git_and_a_bad_range_says_why(self):
         server = self.serve(self.snap, self.payload)
         self.assertEqual(self.ask(server, "POST", "/taught", {"from": "x", "to": self.end})[0], 400)

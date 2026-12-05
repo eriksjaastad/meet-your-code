@@ -1367,6 +1367,7 @@ export function initialState(data, section = sections(data)[0]?.key ?? null) {
 
 // #9352: three ways to ask for teaching on the local page: from where I left off, the whole app, or one part.
 export const TEACH_TITLE = "Teach me";
+export const STALE_PAGE = "This page shows older code than the folder has now: reload it to go on.";
 export const NOTHING_NEW = "Nothing new to teach: you have seen every part, and none has changed since.";
 const TOUR_NAMES = { left: "From where you left off", all: "The whole app" };
 const TOUR_DONE = {
@@ -1767,7 +1768,7 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
       return;
     }
     if (found.at !== asked.at) {
-      teaching.error = "This page shows older code than the folder has now: reload it to go on.";
+      teaching.error = STALE_PAGE;
       draw();
       return;
     }
@@ -1970,15 +1971,19 @@ export function noteTaught(root, changes, redraw, post = postTaught, doc = globa
   doc.addEventListener("visibilitychange", seen);
 }
 
-// The questions packet, undefined when this server has none (404), or {error} when loading it failed.
+// The header naming the commit the overview and its lessons were drawn from (#9352), or null.
+const drawnAt = (response) => response.headers?.get?.("X-Meet-Your-Code-At") || null;
+
+// {teach, at}: the questions packet, undefined when this server has none (404), or {error} when loading it failed,
+// and the commit it was drawn from.
 async function loadTeach() {
   try {
     const response = await fetch("/teach.json", { cache: "no-store" });
-    if (response.status === 404) return undefined;
-    if (!response.ok) return { error: `Server returned HTTP ${response.status}` };
-    return await response.json();
+    if (response.status === 404) return { teach: undefined, at: null };
+    if (!response.ok) return { teach: { error: `Server returned HTTP ${response.status}` }, at: null };
+    return { teach: await response.json(), at: drawnAt(response) };
   } catch (err) {
-    return { error: String(err?.message || err) };
+    return { teach: { error: String(err?.message || err) }, at: null };
   }
 }
 
@@ -2035,16 +2040,19 @@ export async function boot(root, search = globalThis.location?.search) {
     if (data?.project && typeof document !== "undefined") {
       document.title = `Meet Your Code — ${data.project}`;
     }
-    const teach = await loadTeach();
+    const { teach, at: teachAt } = await loadTeach();
     const changes = await loadChanges(search);
     // Teaching asked for on the page (#9352); "From where I left off" only where a record of what was taught is kept.
+    // Notes name the commit the chart and its lessons came from, read with them, never a later server's (null when
+    // a restart fell between the two reads: then every note is refused and the page says reload).
+    const at = drawnAt(response) === teachAt ? teachAt : null;
     const progress = await loadProgress();
     const asked =
       progress === undefined
         ? {}
-        : progress.error
-          ? { progress: loadProgress, error: progress.error }
-          : { progress: loadProgress, note: (id) => postNote(id, progress.at), parts: progress.parts, at: progress.at };
+        : progress.error || progress.at !== at
+          ? { progress: loadProgress, error: progress.error || STALE_PAGE }
+          : { progress: loadProgress, note: (id) => postNote(id, at), parts: progress.parts, at };
     const redraw = createApp(root, data, teach, postTeacher, modeStore, changes, postLessonLog, loadLearning, asked);
     const ok = !teach?.error && !changes?.error;
     // A lesson drawn whole that shows new parts is noted as taught once seen, so the next one marks them (#9349).

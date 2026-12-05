@@ -23,7 +23,7 @@ MAX_POST_BYTES = 64_000
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/latest.json`, `/teacher`, `/lesson-log` and `/taught` on localhost."""
+    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, `/latest.json`, `/teacher`, `/lesson-log` and `/taught` on localhost."""
 
     def _write_json(self, status: int, body: dict | bytes) -> None:
         """Write a JSON response with `status` and `Content-Type: application/json; charset=utf-8`."""
@@ -34,7 +34,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/latest.json`, `/events`, and allowlisted static assets."""
+        """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, `/latest.json`, `/events`, and allowlisted static assets."""
         # The request line as sent: self.path has leading slashes folded away.
         path = self.requestline.split()[1].partition("?")[0]
         if path == "/overview.json":
@@ -49,6 +49,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.changes()
         if path == "/learning.json":
             return self.learning()
+        if path == "/taught.json":
+            return self.progress()
         if path == "/latest.json":
             return self.latest()
         if path == "/events":
@@ -188,8 +190,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._write_json(200, found)
 
     def taught(self):
-        """Note the parts the lesson `{"from", "to"}` taught as new, once its page shows it (#9349), in the record on
-        this computer that tells the next lesson what is already taught."""
+        """Note the parts the lesson `{"from", "to"}` taught as new, once its page shows it (#9349), or the one part
+        `{"part": id}` whose lesson was asked for on the page (#9352), in the record on this computer that tells the
+        next lesson what is already taught."""
         snap = self.server.git
         if snap is None or "error" in snap:  # a lesson needs the repository the overview was drawn from
             return self.send_error(404)
@@ -197,12 +200,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if data is None:
             return
         try:
-            result = taught.record(snap, self.server.overview, data.get("from"), data.get("to"))
+            if "part" in data:
+                result = taught.note(snap, self.server.overview, data["part"])
+            else:
+                result = taught.record(snap, self.server.overview, data.get("from"), data.get("to"))
         except PlanError as exc:
             return self._write_json(400, {"error": str(exc)})
         except OSError as exc:
             return self._write_json(500, {"error": f"could not note what this lesson taught: {exc}"})
         return self._write_json(200, result)
+
+    def progress(self):
+        """Which parts are taught and unchanged since, against the code this overview shows (#9352): where
+        "from where I left off" starts. 404 outside git, 500 with git's reason when git could not be read."""
+        snap = self.server.git
+        if snap is None:
+            return self.send_error(404)
+        if "error" in snap:
+            return self._write_json(500, {"error": snap["error"]})
+        try:
+            found = taught.progress(snap, self.server.overview)
+        except PlanError as exc:
+            return self._write_json(500, {"error": str(exc)})
+        except OSError as exc:
+            return self._write_json(500, {"error": f"could not read what was taught before: {exc}"})
+        return self._write_json(200, found)
 
     def learning(self):
         """The "Am I learning?" view's facts (#9328): this repository's lines in the learning log, by week, and
@@ -311,7 +333,7 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 class OverviewServer(Server):
-    """Serve the component overview page, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, and POST `/teacher`, `/lesson-log` and `/taught` on localhost only."""
+    """Serve the component overview page, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, and POST `/teacher`, `/lesson-log` and `/taught` on localhost only."""
 
     def __init__(self, port, payload, teach_packet=None, teacher_connection=None, git=None):
         self.files = {

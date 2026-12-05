@@ -109,6 +109,42 @@ class ChangedSinceTaughtTest(TaughtCase):
         self.assertEqual(found["shared:python:helpers.py"], second, "an unchanged part is still marked")
 
 
+class OnDemandTest(TaughtCase):
+    """#9352: a lesson asked for on the page notes its one part, and "from where I left off" reads which are taught."""
+
+    def taught(self, snap, payload):
+        return {pid: bool(at) for pid, at in taught.progress(snap, payload)["parts"].items()}
+
+    def test_a_part_seen_on_the_page_is_taught_until_its_files_change(self):
+        self.assertFalse(any(self.taught(self.snap, self.payload).values()))
+        self.assertEqual(taught.note(self.snap, self.payload, "component:python:alpha"), {"taught": ["component:python:alpha"]})
+        self.assertEqual(taught.note(self.snap, self.payload, "component:python:alpha"), {"taught": []}, "seen again")
+        [line] = self.lines()
+        self.assertEqual((line["from"], line["to"], line["parts"], sorted(line["shapes"])), (self.end, self.end, ["component:python:alpha"], ["component:python:alpha"]))
+        self.assertEqual([p for p, t in self.taught(self.snap, self.payload).items() if t], ["component:python:alpha"])
+        _, snap, payload = self.change("alpha.py", "from helpers import shared\n\ndef main():\n    return shared() * 30\n", "feat: Thirty")
+        self.assertFalse(self.taught(snap, payload)["component:python:alpha"], "changed since: taught again")
+
+    def test_a_part_seen_in_saved_edits_is_noted_at_their_saved_commit(self):
+        (self.root / "beta.py").write_text("from helpers import shared\n\ndef main():\n    return shared() + 400\n")
+        snap, payload = changes.snapshot(self.root), overview.build(self.root)
+        taught.note(snap, payload, "component:python:beta")
+        [line] = self.lines()
+        self.assertNotEqual(line["to"], self.end)
+        self.assertEqual(changes._git(self.root, "rev-parse", f"{line['to']}^{{tree}}").strip(), snap["tree"])
+        self.assertTrue(self.taught(snap, payload)["component:python:beta"])
+        commit(self.root, "feat: Four hundred")
+        self.assertTrue(self.taught(changes.snapshot(self.root), overview.build(self.root))["component:python:beta"], "committed as seen")
+
+    def test_a_merge_lesson_counts_as_seen_and_an_unknown_part_is_refused(self):
+        taught.record(self.snap, self.payload, self.start, self.end)
+        self.assertEqual({p for p, t in self.taught(self.snap, self.payload).items() if t}, set(ALL))
+        self.assertEqual(taught.note(self.snap, self.payload, "component:python:alpha"), {"taught": []})
+        with self.assertRaisesRegex(changes.PlanError, "no part"):
+            taught.note(self.snap, self.payload, "component:python:nope")
+        self.assertEqual(len(self.lines()), 1)
+
+
 class TaughtServerTest(TaughtCase):
     def serve(self, snap, payload):
         try:
@@ -139,6 +175,18 @@ class TaughtServerTest(TaughtCase):
         self.assertEqual(status, 200)
         self.assertEqual({p["name"]: p["taught"] and p["taught"]["at"] for p in found["parts"]},
                          {"alpha": self.end, "beta": None, "helpers.py": self.end, "go": self.end, "h.js": self.end})
+
+    def test_a_part_noted_on_one_server_is_taught_on_the_next_and_outside_git_there_is_no_record(self):
+        server = self.serve(self.snap, self.payload)
+        self.assertEqual(self.ask(server, "POST", "/taught", {"part": "shared:python:helpers.py"}), (200, {"taught": ["shared:python:helpers.py"]}))
+        self.assertEqual(self.ask(server, "POST", "/taught", {"part": "nope"})[0], 400)
+        status, found = self.ask(self.serve(self.snap, self.payload), "GET", "/taught.json")
+        self.assertEqual(status, 200)
+        self.assertEqual([p for p, t in found["parts"].items() if t], ["shared:python:helpers.py"])
+        self.assertEqual(found["parts"]["shared:python:helpers.py"]["at"], self.end)
+        outside = self.serve(None, self.payload)
+        self.assertEqual(self.ask(outside, "GET", "/taught.json")[0], 404)
+        self.assertEqual(self.ask(outside, "POST", "/taught", {"part": "shared:python:helpers.py"})[0], 404)
 
     def test_taught_is_refused_without_json_or_git_and_a_bad_range_says_why(self):
         server = self.serve(self.snap, self.payload)

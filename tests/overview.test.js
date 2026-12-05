@@ -28,6 +28,8 @@ import {
   loadChanges,
   loadLearning,
   LEARNING_TITLE,
+  NOTHING_NEW,
+  TEACH_TITLE,
   NO_LESSONS,
   renderLearning,
   LOGGED_NOTE,
@@ -482,6 +484,98 @@ test("clicking a component opens its own lesson: what it is for, the walk, the b
   // With no lessons in the packet (an older server), a component opens as before.
   const bare = renderOverview(data, { ...initialState(data), tab: "group:commands", component: "demo" }, sampleTeach());
   assert.equal(bare.includes("ov-component-lesson"), false);
+});
+
+// #9352: three ways to ask for teaching on the local page.
+test("Teach me walks the whole app in order, starts where you left off, and opens one part; each lesson seen is noted once", async () => {
+  const data = samplePythonData();
+  const { root, click } = fakeRoot();
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const DEMO = "component:python:demo";
+  const UTIL = "shared:python:sub/util.py";
+  const notes = [];
+  let parts = { [DEMO]: { at: "a".repeat(40) }, [UTIL]: null };
+  const asked = { parts, progress: async () => ({ parts }), note: async (id) => (notes.push(id), { taught: [id] }) };
+  createApp(root, data, lessonTeach(), async () => ({}), { get: () => "vibe", set() {} }, undefined, undefined, undefined, asked);
+  let html = root.innerHTML;
+  assert.ok(html.includes(`>${TEACH_TITLE}</h2>`));
+  assert.ok(html.indexOf('data-action="teach-left-off"') < html.indexOf('data-action="teach-all"'), "where you left off comes first");
+  assert.ok(html.includes("Starts at sub/util.py, the first part that is new or changed since you saw it."));
+  assert.ok(html.includes("Every part, one at a time, in order: 2 parts."), "the JavaScript lesson has no part on this page");
+  assert.deepEqual(notes, [], "the first screen notes nothing");
+
+  // The whole app: every part in the packet's order, Next, then Done back on the first screen.
+  click({ "data-action": "teach-all" });
+  html = root.innerHTML;
+  assert.ok(html.includes("The whole app: part 1 of 2, demo"));
+  assert.ok(html.includes("“What is demo for?”"));
+  await tick();
+  assert.deepEqual(notes, [DEMO]);
+  click({ "data-action": "tour-next" });
+  html = root.innerHTML;
+  assert.ok(html.includes("The whole app: part 2 of 2, sub/util.py"));
+  assert.ok(html.includes("“What is sub/util.py for?”"));
+  assert.ok(html.includes('data-action="tour-next">Done</button>'));
+  await tick();
+  assert.deepEqual(notes, [DEMO, UTIL]);
+  click({ "data-action": "tour-next" });
+  html = root.innerHTML;
+  assert.equal(html.includes("ov-tour"), false);
+  assert.ok(html.includes("That was every part of the app."));
+
+  // From where I left off reads the record afresh: demo taught, so it walks sub/util.py alone.
+  parts = { [DEMO]: { at: "a".repeat(40) }, [UTIL]: null };
+  click({ "data-action": "teach-left-off" });
+  await tick();
+  html = root.innerHTML;
+  assert.ok(html.includes("From where you left off: part 1 of 1, sub/util.py"));
+  assert.ok(html.includes("“What is sub/util.py for?”"));
+  assert.deepEqual(notes, [DEMO, UTIL], "a lesson already noted from this page is not sent again");
+  click({ "data-action": "tour-next" });
+  assert.ok(root.innerHTML.includes("That was everything new."));
+  parts = { [DEMO]: { at: "a".repeat(40) }, [UTIL]: { at: "b".repeat(40) } };
+  click({ "data-action": "teach-left-off" });
+  await tick();
+  assert.ok(root.innerHTML.includes(NOTHING_NEW));
+  assert.equal(root.innerHTML.includes("ov-tour"), false);
+
+  // One part: a plain list of the parts, and a pick opens its lesson with no walk.
+  click({ "data-action": "teach-pick" });
+  html = root.innerHTML;
+  assert.ok(html.includes('data-action="teach-pick" aria-expanded="true"'));
+  assert.ok(html.includes(`data-action="teach-open" data-part="${DEMO}"`));
+  assert.ok(html.includes(`data-part="${esc(UTIL)}"`));
+  click({ "data-action": "teach-open", "data-part": DEMO });
+  html = root.innerHTML;
+  assert.ok(html.includes("“What is demo for?”"));
+  assert.equal(html.includes("ov-tour"), false);
+});
+
+test("Teach me says where you left off could not be read, says a failed note once, and is absent on /try/", async () => {
+  const data = samplePythonData();
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const { root, click } = fakeRoot();
+  let notes = 0;
+  const asked = { progress: async () => ({ error: "git <broke>" }), note: async () => (notes++, { error: "disk <full>" }) };
+  createApp(root, data, lessonTeach(), async () => ({}), { get: () => "vibe", set() {} }, undefined, undefined, undefined, asked);
+  click({ "data-action": "teach-left-off" });
+  await tick();
+  assert.ok(root.innerHTML.includes("Could not tell where you left off: git &lt;broke&gt;"));
+  click({ "data-action": "teach-open", "data-part": "component:python:demo" });
+  await tick();
+  assert.ok(root.innerHTML.includes("Could not note that you saw this lesson, so it may be taught again: disk &lt;full&gt;"));
+  assert.equal(notes, 1, "the redraw after a failure does not send it again");
+
+  // Outside git: the whole app and one part, but no "From where I left off" and no notes.
+  const plain = fakeRoot();
+  createApp(plain.root, data, lessonTeach(), async () => ({}), { get: () => "vibe", set() {} }, undefined, undefined, undefined, {});
+  assert.ok(plain.root.innerHTML.includes('data-action="teach-all"'));
+  assert.equal(plain.root.innerHTML.includes("teach-left-off"), false);
+  plain.click({ "data-action": "teach-open", "data-part": "component:python:demo" });
+  assert.ok(plain.root.innerHTML.includes("“What is demo for?”"));
+
+  // /try/ passes nothing: no Teach me at all.
+  assert.equal(renderOverview(data, initialState(data), lessonTeach()).includes(TEACH_TITLE), false);
 });
 
 // #9326: what /changes.json says a merge changed in the sample project.
@@ -1804,6 +1898,121 @@ test("a second change teaches only the new part, after a server restart", { time
     assert.deepEqual(errors, []);
     const lines = readFileSync(join(home, "taught.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
     assert.deepEqual(lines.map((l) => [l.from, l.to, l.parts]), [[first, second, ["component:python:a"]], [first, third, ["component:python:b"]]]);
+  } finally {
+    server.run.kill();
+    await browser?.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// #9352 in a real browser: from where I left off moves on after each lesson seen, and past a server restart comes
+// back only for the part that changed; the whole app walks every part; one part opens the lesson picked.
+test("Teach me: from where I left off moves on, the whole app walks every part, one part opens its lesson", { timeout: 120_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "myc-teachme-"));
+  const home = mkdtempSync(join(tmpdir(), "myc-home-"));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home };
+  delete env.MEET_YOUR_CODE_MODEL;
+  delete env.ASBUILT_MODEL;
+  const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
+  const commit = (message) => (git("add", "-A"), git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message), git("rev-parse", "HEAD"));
+  const source = (name, n) => `def ${name}():\n    return ${n}\n\nif __name__ == "__main__":\n    ${name}()\n`;
+  const serve = () => {
+    const run = spawn("uv", ["run", "-q", "meet-your-code", dir, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"], signal: t.signal, env });
+    const address = new Promise((resolve, reject) => {
+      let out = "";
+      run.stdout.on("data", (part) => {
+        out += part;
+        const found = out.match(/http:\/\/127\.0\.0\.1:\d+\//);
+        if (found) resolve(found[0]);
+      });
+      run.on("exit", (code) => reject(new Error(`meet-your-code exited ${code} before printing its address`)));
+    });
+    address.catch(() => {});
+    return { run, address };
+  };
+  git("init", "-q");
+  writeFileSync(join(dir, "a.py"), source("main", 1));
+  writeFileSync(join(dir, "b.py"), source("run", 1));
+  writeFileSync(join(dir, "c.py"), source("go", 1));
+  const first = commit("first");
+  let server = serve();
+  let browser;
+  try {
+    browser = await chromium.launch({ args: ["--use-mock-keychain"] });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    const where = page.locator(".ov-tour-where");
+    const question = page.locator(".ov-component-lesson .ov-board h2");
+    // Click `action` and wait for the lesson it opens to be noted as seen.
+    const opensNoted = async (selector) => {
+      const noted = page.waitForResponse((r) => r.url().endsWith("/taught") && r.request().method() === "POST");
+      await page.locator(selector).click();
+      assert.equal((await noted).status(), 200);
+    };
+    const open = async (address) => {
+      await page.goto(address);
+      await page.locator(".ov-teach-me").waitFor();
+    };
+    const leftOff = '[data-action="teach-left-off"]';
+    const next = '[data-action="tour-next"]';
+
+    // Nothing seen yet: it starts at the first part, and the first lesson seen moves it on.
+    await open(await server.address);
+    assert.equal(await page.locator(".ov-teach-me h2").innerText(), "Teach me");
+    assert.match(await page.locator(leftOff).innerText(), /Starts at a,/);
+    await opensNoted(leftOff);
+    assert.equal(await where.innerText(), "From where you left off: part 1 of 3, a");
+    assert.equal(await question.innerText(), "“What is a for?”");
+    await page.locator('[data-action="tour-stop"]').click();
+    await open(await server.address); // a fresh page reads the record afresh
+    assert.match(await page.locator(leftOff).innerText(), /Starts at b,/);
+    await opensNoted(leftOff);
+    assert.equal(await where.innerText(), "From where you left off: part 1 of 2, b");
+    await opensNoted(next);
+    assert.equal(await where.innerText(), "From where you left off: part 2 of 2, c");
+    await page.locator(next).click(); // Done
+    assert.match(await page.locator(".ov-teach-me").innerText(), /That was everything new/);
+    await page.locator(leftOff).click();
+    await page.getByText("Nothing new to teach").first().waitFor();
+
+    // b changes and the server restarts on the new commit: from where I left off comes back for b alone.
+    server.run.kill();
+    writeFileSync(join(dir, "b.py"), source("run", 2));
+    const second = commit("feat: Change b");
+    server = serve();
+    await open(await server.address);
+    await opensNoted(leftOff);
+    assert.equal(await where.innerText(), "From where you left off: part 1 of 1, b");
+    assert.equal(await question.innerText(), "“What is b for?”");
+    await page.locator(next).click();
+
+    // The whole app: every part in order, whatever was seen; then one part picked from the list.
+    await page.locator('[data-action="teach-all"]').click();
+    for (const [i, name] of ["a", "b", "c"].entries()) {
+      assert.equal(await where.innerText(), `The whole app: part ${i + 1} of 3, ${name}`);
+      assert.equal(await question.innerText(), `“What is ${name} for?”`);
+      await page.locator(next).click();
+    }
+    assert.match(await page.locator(".ov-teach-me").innerText(), /That was every part of the app/);
+    await page.locator('[data-action="teach-pick"]').click();
+    await page.locator('[data-action="teach-open"][data-part="component:python:c"]').click();
+    assert.equal(await question.innerText(), "“What is c for?”");
+    assert.equal(await page.locator(".ov-tour").count(), 0);
+
+    // At phone width the three choices stack inside the screen.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await open(await server.address);
+    assert.ok(await page.locator(".ov-teach-me").evaluate((el) => el.scrollWidth <= el.clientWidth), "no sideways scroll");
+    assert.deepEqual(errors, []);
+    const lines = readFileSync(join(home, "taught.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(lines.map((l) => [l.from, l.to, l.parts]), [
+      [first, first, ["component:python:a"]],
+      [first, first, ["component:python:b"]],
+      [first, first, ["component:python:c"]],
+      [second, second, ["component:python:b"]],
+    ]);
   } finally {
     server.run.kill();
     await browser?.close();

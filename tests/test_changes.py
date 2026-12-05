@@ -159,8 +159,7 @@ class ChangesTest(MergeCase):
             with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(outside).parent)}):
                 self.assertIsNone(changes.snapshot(outside))
         self.assertIsNone(changes.snapshot(self.root / "alpha.py"))
-        tree = git(self.root, "rev-parse", f"{self.end}^{{tree}}")
-        self.assertEqual(self.snap, {"root": self.root, "head": self.end, "dirty": [], "tree": tree})
+        self.assertEqual(self.snap, {"root": self.root, "head": self.end, "dirty": []})
 
     def test_a_broken_git_is_an_error_not_a_missing_repository(self):
         with mock.patch.dict(os.environ, {"PATH": ""}), self.assertRaisesRegex(PlanError, "git could not run"):
@@ -187,64 +186,6 @@ class ChangesTest(MergeCase):
                 found = changes.changes(changes.snapshot(self.root), self.payload, before, after)
                 self.assertEqual(found["outside"], ["lib"])
                 git(self.root, "config", "--unset", key)
-
-
-class SavedEditsTest(MergeCase):
-    """A lesson on saved, uncommitted edits (#9348) ends at the working tree made a commit."""
-
-    def save_edits(self):
-        (self.root / "beta.py").write_text("from helpers import shared\n\ndef main():\n    return shared() + 9\n")
-        (self.root / "two.js").unlink()  # governance: allow-delete DS001: a file in this test's own temporary repository, deleted to test a deletion
-        (self.root / "new.py").write_text("def fresh():\n    return 0\n")
-        (self.root / "secret.py").write_text("x = 1\n")
-        (self.root / ".git" / "info" / "exclude").write_text("secret.py\n")
-
-    def test_the_lesson_names_the_parts_the_saved_edits_changed(self):
-        self.save_edits()
-        status = git(self.root, "status", "--porcelain")
-        end = changes.saved_commit(self.root)
-        self.assertEqual(git(self.root, "status", "--porcelain"), status)  # the index and the files are untouched
-        found = changes.changes(changes.snapshot(self.root), overview.build(self.root), self.end, end)
-        self.assertEqual(found["drawn"], "match")
-        self.assertEqual((found["commits"], found["commit_count"]), ([changes.SAVED_SUBJECT], 1))
-        self.assertEqual([p["name"] for p in found["parts"]], ["beta"])
-        self.assertEqual((found["outside"], found["deleted"]), (["new.py"], ["two.js"]))  # secret.py is ignored
-
-    def test_saves_that_put_heads_code_back_still_match(self):
-        before = (self.root / "beta.py").read_text()
-        (self.root / "beta.py").write_text("def main():\n    return 0\n")
-        (self.root / "beta.py").write_text(before)  # edited, then saved back as it was
-        snap = changes.snapshot(self.root)
-        self.assertEqual(snap["dirty"], [])
-        end = changes.saved_commit(self.root)
-        found = changes.changes(snap, self.payload, self.end, end)
-        self.assertEqual((found["drawn"], found["parts"], found["outside"]), ("match", [], []))
-
-    def test_the_same_saved_code_is_the_same_commit(self):
-        self.save_edits()
-        end = changes.saved_commit(self.root)
-        self.assertEqual(changes.saved_commit(self.root), end)
-        (self.root / "new.py").write_text("def fresh():\n    return 1\n")
-        self.assertNotEqual(changes.saved_commit(self.root), end)
-
-    def test_an_overview_drawn_before_a_later_save_does_not_match_it(self):
-        self.save_edits()
-        snap = changes.snapshot(self.root)
-        end = changes.saved_commit(self.root)
-        self.assertEqual(changes.drawn_head(snap, end), end)
-        (self.root / "beta.py").write_text("def main():\n    return 0\n")
-        later = changes.saved_commit(self.root)
-        self.assertEqual(changes.drawn_head(snap, later), self.end)
-        self.assertEqual(changes.changes(snap, self.payload, self.end, later)["drawn"], "other_commit")
-        self.assertEqual(changes.drawn_head(snap, "not a commit"), self.end)
-
-    def test_before_the_first_commit_the_lesson_starts_from_no_files(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        git(root, "init", "-q")
-        (root / "a.py").write_text("def a():\n    return 1\n")
-        start, end = changes.empty_commit(root), changes.saved_commit(root)
-        self.assertEqual(changes.changed_files(root, start, end), (["a.py"], []))
-        self.assertEqual(changes.commit_subjects(root, start, end), ([changes.SAVED_SUBJECT], 1))
 
 
 class ChangesServerTest(MergeCase):

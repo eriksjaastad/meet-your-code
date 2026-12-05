@@ -1,22 +1,22 @@
 import contextlib
 import fcntl
 import io
+import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
-from meet_your_code import lessons, saves
+from meet_your_code import lessons
 from meet_your_code.cli import main
 
 A, B = "a" * 40, "b" * 40
-REAL_WATCHER_ARGV = lessons._watcher_argv
 
 
 def git(cwd, *args):
@@ -364,7 +364,7 @@ class RealHookTest(unittest.TestCase):
     def test_a_merge_opens_the_range_without_waiting_for_the_server(self):
         start = head(self.repo)
         git(self.repo, "checkout", "-q", "-b", "work")
-        (self.repo / "app.py").write_text("def a():\n    return 2\n")
+        (self.repo / "app.py").write_text("def a():\n    return 1\n\n\ndef b():\n    return a()\n")  # worth teaching
         git(self.repo, *COMMIT, "-am", "two")
         end = head(self.repo)
         git(self.repo, "checkout", "-q", "main")
@@ -396,74 +396,12 @@ def wait_for(ready, seconds):
         time.sleep(0.1)
 
 
-class SavesTest(unittest.TestCase):
-    """The local trigger's watcher (#9348): which saved paths are code, and one lesson per burst of saves."""
+class CommitTriggerTest(unittest.TestCase):
+    """`lessons on --trigger commit` (#9355): the real post-commit hook, run by git, with the server start stubbed."""
 
     def setUp(self):
-        self.enterContext(mock.patch.dict(os.environ, GIT_ENV))
-        self.repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        git(self.repo, "init", "-q")
-        (self.repo / ".gitignore").write_text("ignored.py\nout/\n")
-        (self.repo / "app.py").write_text("def a():\n    return 1\n")
-
-    def test_only_charted_code_that_git_does_not_ignore_counts(self):
-        names = ["app.py", "ignored.py", "out/z.py", ".git/index", ".git/x.py", "dist/x.py", "build/y.js",
-                 "node_modules/m.js", "README.md", "tests/test_a.py", "web/app.ts"]
-        paths = [self.repo / name for name in names] + [self.repo.parent / "elsewhere.py"]
-        self.assertEqual(saves.code_changes(self.repo, paths), ["app.py", "web/app.ts"])
-
-    def test_a_submodule_or_nested_repository_is_not_this_ones_code(self):
-        (self.repo / "lib").mkdir()
-        (self.repo / "lib" / ".git").write_text("gitdir: ../.git/modules/lib\n")  # how a submodule's checkout looks
-        (self.repo / "lib" / "deep").mkdir()
-        paths = [self.repo / "lib" / "app.py", self.repo / "lib" / "deep" / "x.py", self.repo / "app.py"]
-        self.assertEqual(saves.code_changes(self.repo, paths), ["app.py"])  # and git check-ignore is never asked about lib/
-
-    def listen(self):
-        """Run the watcher in a thread; the list it appends to at each lesson."""
-        taught, stop = [], threading.Event()
-        watcher = threading.Thread(target=saves.run, args=(self.repo, lambda: taught.append(time.monotonic()), stop))
-        watcher.start()
-        self.addCleanup(watcher.join)
-        self.addCleanup(stop.set)
-        time.sleep(3)  # listening, and past a lesson for setUp's writes, which macOS may report as the watch begins
-        taught.clear()
-        return taught
-
-    def test_a_burst_of_saves_teaches_once_and_ignored_saves_never(self):
-        taught = self.listen()
-        for n in range(5):  # saves 300 ms apart: one burst
-            (self.repo / "app.py").write_text(f"def a():\n    return {n}\n")
-            time.sleep(0.3)
-        wait_for(lambda: taught, 8)
-        time.sleep(3)
-        self.assertEqual(len(taught), 1)
-        (self.repo / "ignored.py").write_text("x = 1\n")
-        (self.repo / "README.md").write_text("notes\n")
-        (self.repo / "dist").mkdir()
-        (self.repo / "dist" / "built.py").write_text("x = 1\n")
-        time.sleep(4)
-        self.assertEqual(len(taught), 1)
-        (self.repo / "app.py").write_text("def a():\n    return 9\n")
-        wait_for(lambda: len(taught) > 1, 8)
-        self.assertEqual(len(taught), 2)
-
-    def test_saves_that_never_stop_still_teach_by_the_most_wait(self):
-        self.enterContext(mock.patch.object(saves, "MOST_MS", 3000))
-        taught = self.listen()
-        began = time.monotonic()
-        while time.monotonic() - began < 6:  # never quiet for QUIET_MS
-            (self.repo / "app.py").write_text(f"x = {time.monotonic()}\n")
-            time.sleep(0.5)
-        self.assertTrue(taught)
-        self.assertLess(taught[0] - began, 5)
-
-
-class LocalTriggerTest(unittest.TestCase):
-    """`lessons on --trigger local` with a real watcher process; only the server start is stubbed."""
-
-    def setUp(self):
-        self.enterContext(mock.patch.dict(os.environ, {**GIT_ENV, "MEET_YOUR_CODE_OPEN": "print"}))
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {**GIT_ENV, "MEET_YOUR_CODE_OPEN": "print", "MEET_YOUR_CODE_HOME": str(self.home)}))
         self.repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "a repo"
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
@@ -471,115 +409,184 @@ class LocalTriggerTest(unittest.TestCase):
         git(self.repo, "add", "app.py")
         git(self.repo, *COMMIT, "-m", "one")
         self.git_dir = self.repo / ".git"
-        self.hook = self.git_dir / "hooks" / "post-merge"
-        stub = (
+        self.log = self.git_dir / "meet-your-code-lessons.log"
+        self.stub = (
             "import sys; from meet_your_code import lessons; "
-            "lessons._server_port = lambda root: 9123; sys.exit(lessons.main(['watch', sys.argv[1]]))"
+            "lessons._server_port = lambda root: 9123; sys.exit(lessons.main(sys.argv[2:]))"
         )
-        self.enterContext(mock.patch.object(lessons, "_watcher_argv", lambda root: [sys.executable, "-c", stub, str(root)]))
-        self.addCleanup(lessons._stop_watcher, self.git_dir)
 
     def cli(self, *argv):
         with (
             contextlib.chdir(self.repo),
+            mock.patch.object(lessons, "command", return_value=[sys.executable, "-c", self.stub]),
             contextlib.redirect_stdout(io.StringIO()) as out,
             contextlib.redirect_stderr(io.StringIO()) as err,
         ):
             code = main(["lessons", *argv])
         return code, out.getvalue() + err.getvalue()
 
-    def test_a_saved_edit_opens_a_lesson_within_10_s_and_off_stops_the_watcher(self):
-        self.assertEqual(self.cli("on")[0], 0)  # merge first: switching to local removes our hook
-        self.assertTrue(self.hook.exists())
-        code, said = self.cli("on", "--trigger", "local")
+    def commit(self, name, text, message):
+        self.log.unlink(missing_ok=True)  # governance: allow-delete DS001: a temp repository's hook log, so each commit's line is its own
+        start = head(self.repo)
+        (self.repo / name).write_text(text)
+        git(self.repo, "add", name)
+        git(self.repo, *COMMIT, "-m", message)
+        wait_for(lambda: self.log.exists() and self.log.read_text().endswith("\n"), 20)
+        return start, head(self.repo), self.log.read_text()
+
+    def test_a_commit_worth_teaching_opens_its_lesson_and_a_text_only_one_is_noted_quietly(self):
+        code, said = self.cli("on", "--trigger", "commit")
         self.assertEqual(code, 0, said)
-        self.assertFalse(self.hook.exists())
-        pid, root = lessons._watcher(self.git_dir)
-        self.assertEqual(root, self.repo)
-        self.assertEqual(self.cli("status"), (0, f"meet-your-code: lessons on, trigger local. Watching {self.repo}, process {pid}.\n"))
-        time.sleep(3.5)  # listening, and past a lesson for setUp's writes, which macOS may report as the watch begins
-        log = self.git_dir / "meet-your-code-lessons.watch.log"
-        (self.git_dir / "meet-your-code-lessons.taught").unlink(missing_ok=True)  # governance: allow-delete DS001: a temp repository's state, so the first lesson starts at HEAD
-        before = log.read_text().count("http")
-        urls = []
-        for n, (name, text) in enumerate([("app.py", "return 2"), ("new.py", "x = 1")], before + 1):
-            began = time.monotonic()
-            (self.repo / name).write_text(f"def a():\n    {text}\n")  # saved, not committed
-            wait_for(lambda: log.read_text().count("http") == n, 10)
-            self.assertLess(time.monotonic() - began, 10, f"no lesson within 10 s of save {n}")
-            urls.append(log.read_text().splitlines()[-1])
-        sha = head(self.repo)
-        first, second = (parse_qs(urlparse(url).query) for url in urls)
-        # Each lesson ends at the saved working tree as a commit on HEAD, and starts where the last one ended.
-        self.assertEqual(first["from"], [sha])
-        self.assertEqual(second["from"], first["to"])
-        end = second["to"][0]
-        self.assertEqual(git_out(self.repo, "rev-parse", f"{end}^"), sha)
-        self.assertEqual(git_out(self.repo, "show", f"{end}:new.py"), "def a():\n    x = 1")
-        self.assertEqual((self.git_dir / "meet-your-code-lessons.taught").read_text(), end)
-        self.assertEqual(git_out(self.repo, "status", "--porcelain"), "M app.py\n?? new.py")  # nothing staged or committed
+        self.assertIn("trigger commit, threshold behaviour", said)
+        self.assertTrue((self.git_dir / "hooks" / "post-commit").exists())
+        self.assertFalse((self.git_dir / "hooks" / "post-merge").exists())
+        start, end, log = self.commit("app.py", "def a():\n    return 1\n\n\ndef b():\n    return a()\n", "feat: b")
+        self.assertEqual(log, f"http://127.0.0.1:9123/?from={start}&to={end}\n")
+        start, end, log = self.commit("README.md", "# Notes\n", "docs: notes")
+        self.assertIn("no lesson at threshold behaviour: docs or wording: README.md", log)
+        quiet_line = json.loads((self.home / "quiet.jsonl").read_text())
+        self.assertEqual((quiet_line["from"], quiet_line["to"], quiet_line["weight"]), (start, end, ""))
+        self.assertEqual(quiet_line["reasons"], ["docs or wording: README.md"])
+
+    def test_the_threshold_is_saved_and_decides(self):
+        self.assertEqual(self.cli("on", "--trigger", "commit", "--threshold", "everything")[0], 0)
+        self.assertEqual(self.cli("status"), (0, f"meet-your-code: lessons on, trigger commit, threshold everything. Hook: {self.git_dir / 'hooks' / 'post-commit'}\n"))
+        start, end, log = self.commit("app.py", "def a():\n    return 2\n", "fix: two")  # a changed value: code, not behaviour
+        self.assertEqual(log, f"http://127.0.0.1:9123/?from={start}&to={end}\n")
+        self.assertEqual(self.cli("on", "--trigger", "commit", "--threshold", "big")[0], 0)
+        start, end, log = self.commit("app.py", "def a():\n    return 2\n\n\ndef c():\n    return 3\n", "feat: c")
+        self.assertIn("no lesson at threshold big: new function: c in app.py", log)  # a new function is not big
+        start, end, log = self.commit("web.py", "import os\n\ndef key():\n    return os.environ['KEY']\n", "feat: key")
+        self.assertEqual(log, f"http://127.0.0.1:9123/?from={start}&to={end}\n")
+
+    def test_a_rebase_opens_no_lessons(self):
+        self.assertEqual(self.cli("on", "--trigger", "commit")[0], 0)
+        (self.git_dir / "rebase-merge").mkdir()  # as git leaves it while a rebase replays commits
+        (self.repo / "app.py").write_text("def a():\n    return 1\n\n\ndef b():\n    return 2\n")
+        git(self.repo, *COMMIT, "-am", "feat: b")
+        time.sleep(1)  # the hook ran (git waits for it); a lesson would have started its log by now
+        self.assertFalse(self.log.exists())
+
+    def test_an_amend_teaches_only_the_amendment(self):
+        self.assertEqual(self.cli("on", "--trigger", "commit")[0], 0)
+        start, end, log = self.commit("app.py", "def a():\n    return 1\n\n\ndef b():\n    return a()\n", "feat: b")
+        self.assertIn("http://", log)
+        self.log.unlink()  # governance: allow-delete DS001: a temp repository's hook log, so the amend's line is its own
+        (self.repo / "app.py").write_text("def a():\n    return 1\n\n\ndef b():\n    # calls a\n    return a()\n")
+        git(self.repo, "add", "app.py")
+        git(self.repo, *COMMIT, "--amend", "--no-edit")
+        wait_for(lambda: self.log.exists() and self.log.read_text().endswith("\n"), 20)
+        self.assertIn("no lesson at threshold behaviour: comments or formatting only: app.py", self.log.read_text())
+        self.assertEqual(json.loads((self.home / "quiet.jsonl").read_text())["from"], end)
+
+    def test_a_first_commit_is_taught_from_no_files(self):
+        fresh = self.repo.parent / "fresh"
+        fresh.mkdir()
+        git(fresh, "init", "-q", "-b", "main")
+        self.repo, self.git_dir = fresh, fresh / ".git"
+        self.log = self.git_dir / "meet-your-code-lessons.log"
+        self.assertEqual(self.cli("on", "--trigger", "commit")[0], 0)
+        (fresh / "app.py").write_text("def a():\n    return 1\n")
+        git(fresh, "add", "app.py")
+        git(fresh, *COMMIT, "-m", "first")
+        wait_for(lambda: self.log.exists() and self.log.read_text().endswith("\n"), 20)
+        url = self.log.read_text()
+        self.assertIn(f"&to={head(fresh)}", url)
+        empty = git_out(fresh, "rev-parse", f"{parse_qs(urlparse(url.strip()).query)['from'][0]}^{{tree}}")
+        self.assertEqual(empty, git_out(fresh, "hash-object", "-t", "tree", "/dev/null"))
+
+    def test_switching_triggers_keeps_one_hook(self):
+        self.assertEqual(self.cli("on")[0], 0)
+        self.assertEqual(self.cli("on", "--trigger", "commit")[0], 0)
+        self.assertFalse((self.git_dir / "hooks" / "post-merge").exists())
+        self.assertEqual(self.cli("on", "--trigger", "merge")[0], 0)
+        self.assertFalse((self.git_dir / "hooks" / "post-commit").exists())
+        self.assertIn("trigger merge, threshold behaviour", self.cli("status")[1])
         code, said = self.cli("off")
         self.assertEqual(code, 0, said)
-        self.assertIn(f"stopped the watcher (process {pid})", said)
-        self.assertIsNone(lessons._watcher(self.git_dir))
+        self.assertFalse((self.git_dir / "meet-your-code-lessons.threshold").exists())
         self.assertEqual(self.cli("status"), (0, "meet-your-code: lessons off.\n"))
 
-    def test_the_merge_trigger_stops_the_watcher_and_a_dead_watcher_is_reported(self):
-        self.assertEqual(self.cli("on", "--trigger", "local")[0], 0)
-        os.kill(lessons._watcher(self.git_dir)[0], lessons.signal.SIGKILL)  # as a restart of the computer would
-        wait_for(lambda: lessons._watcher(self.git_dir) is None, 5)
+    def test_a_shared_hooks_folder_without_a_post_commit_is_named(self):
+        shared = self.repo.parent / "shared-hooks"
+        shared.mkdir()
+        (shared / "post-merge").write_text(f"#!/bin/sh\n{lessons.DISPATCH}\n")
+        (shared / "post-merge").chmod(0o755)
+        config = self.repo.parent / "gitconfig"
+        config.write_text(f"[core]\n\thooksPath = {shared}\n")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config)}):
+            code, said = self.cli("on", "--trigger", "commit")
+            self.assertEqual(code, 1)
+            self.assertIn(lessons.dispatch("post-commit"), said)
+            self.assertIn(f"{shared / 'post-commit'} does not exist yet", said)
+            self.assertEqual(self.cli("on")[0], 0)  # the merge trigger works, its shared hook runs ours
+
+    def test_an_old_local_setting_is_off_and_said_so(self):
+        (self.git_dir / "meet-your-code-lessons.trigger").write_text("local\n")  # as #9348's `--trigger local` left it
         code, said = self.cli("status")
-        self.assertEqual(code, 1)
-        self.assertIn("the watcher is not running", said)
-        self.assertEqual(self.cli("on", "--trigger", "local")[0], 0)
-        self.assertEqual(self.cli("on")[0], 0)
-        self.assertIsNone(lessons._watcher(self.git_dir))
-        self.assertTrue(self.hook.exists())
-        self.assertIn("trigger merge. Hook:", self.cli("status")[1])
+        self.assertEqual(code, 0)
+        self.assertIn("lessons off. The saved trigger 'local' is not one this version has", said)
+        self.assertIn("--trigger commit", said)
+        self.assertEqual(self.cli("on", "--trigger", "commit")[0], 0)
+        self.assertIn("trigger commit", self.cli("status")[1])
 
-    def test_the_real_watcher_ignores_a_meet_your_code_folder_where_it_was_turned_on(self):
-        poison = self.repo / "src" / "meet_your_code"
-        poison.mkdir(parents=True)
-        (poison / "__init__.py").write_text("raise SystemExit('the checkout copy was imported')\n")
-        with mock.patch.object(lessons, "_watcher_argv", REAL_WATCHER_ARGV), contextlib.chdir(self.repo / "src"):
-            code, said = quiet(main, ["lessons", "on", "--trigger", "local"])
+    def test_an_old_watcher_still_running_is_named_and_stopped(self):
+        (self.git_dir / "meet-your-code-lessons.trigger").write_text("local\n")
+        lock = self.git_dir / "meet-your-code-lessons.watcher"
+        holder = (
+            "import fcntl, sys, time; f = open(sys.argv[1], 'a+'); fcntl.flock(f, fcntl.LOCK_EX); "
+            "f.truncate(0); f.write(f'{__import__(\"os\").getpid()}\\n{sys.argv[2]}'); f.flush(); time.sleep(60)"
+        )
+        old = subprocess.Popen([sys.executable, "-c", holder, str(lock), str(self.repo)])
+        self.addCleanup(old.wait)
+        self.addCleanup(old.kill)
+        wait_for(lambda: lessons._watcher(self.git_dir) is not None, 10)
+        self.assertIn(f"Its watcher still runs (process {old.pid})", self.cli("status")[1])
+        code, said = self.cli("off")
         self.assertEqual(code, 0, said)
-
-    def test_turned_on_in_a_subfolder_it_watches_the_whole_checkout(self):
-        (self.repo / "src").mkdir()
-        with contextlib.chdir(self.repo / "src"), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(main(["lessons", "on", "--trigger", "local"]), 0)
-        self.assertEqual(lessons._watcher(self.git_dir)[1], self.repo)
-
-    def test_another_worktree_is_told_its_saves_are_not_watched(self):
-        tree = self.repo.parent / "the tree"
-        git(self.repo, "worktree", "add", "-q", "-b", "wt", str(tree))
-        self.assertEqual(self.cli("on", "--trigger", "local")[0], 0)
-        with contextlib.chdir(tree), contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(main(["lessons", "status"]), 0)
-        self.assertIn(f"Watching {self.repo}", out.getvalue())
-        self.assertIn(f"Saves in this checkout ({tree}) do not open lessons", out.getvalue())
-
-    def test_a_failed_switch_leaves_the_working_trigger_running(self):
-        self.assertEqual(self.cli("on", "--trigger", "local")[0], 0)
-        pid = lessons._watcher(self.git_dir)[0]
-        self.hook.parent.mkdir(parents=True, exist_ok=True)
-        self.hook.write_text("#!/bin/sh\necho theirs\n")
-        self.assertEqual(self.cli("on")[0], 1)  # a foreign hook: merge cannot be set up
-        self.assertEqual(lessons._watcher(self.git_dir)[0], pid)
-        self.assertEqual(self.cli("status")[0], 0)
-        self.hook.write_text(f"#!/bin/sh\n{lessons.MARKER}\n")  # ours: merge works
-        self.hook.chmod(0o755)
-        with mock.patch.object(lessons, "_start_watcher", side_effect=OSError("the watcher stopped (exit 1)")):
-            self.assertEqual(self.cli("on")[0], 0)
-            self.assertEqual(self.cli("on", "--trigger", "local")[0], 1)
-        self.assertTrue(self.hook.exists())  # the merge hook stays when the watcher cannot start
-        self.assertIn("trigger merge", self.cli("status")[1])
+        self.assertIn(f"stopped the saved-edits watcher an older version started (process {old.pid})", said)
+        self.assertIsNone(lessons._watcher(self.git_dir))
 
     def test_an_earlier_hook_without_a_saved_trigger_is_the_merge_trigger(self):
         self.assertEqual(self.cli("on")[0], 0)
         (self.git_dir / "meet-your-code-lessons.trigger").unlink()  # governance: allow-delete DS001: a temp repository, as a hook written before #9348 left it
         self.assertIn("trigger merge", self.cli("status")[1])
+
+
+class CheckAndOpenTest(unittest.TestCase):
+    def test_a_change_the_parser_cannot_judge_is_taught(self):
+        with (
+            mock.patch.object(lessons, "_common_dir", return_value=Path("/nowhere")),
+            mock.patch.object(lessons.worth, "classify", side_effect=lessons.PlanError("git diff failed")),
+            mock.patch.object(lessons, "open_lesson", return_value=0) as opened,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(lessons.check_and_open("/r", A, B), 0)
+        opened.assert_called_once_with("/r", A, B)
+        self.assertIn("could not tell whether this change is worth teaching (git diff failed)", out.getvalue())
+
+    def test_an_earlier_commit_judged_last_does_not_replace_the_newer_lesson(self):
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, GIT_ENV))
+        git(repo, "init", "-q")
+        shas = []
+        for n in range(3):
+            (repo / "a.py").write_text(f"def a{n}():\n    return {n}\n")
+            git(repo, "add", "a.py")
+            git(repo, *COMMIT, "-m", str(n))
+            shas.append(head(repo))
+        (repo / ".git" / "meet-your-code-lessons.latest").write_text(f"{shas[1]} {shas[2]}\n")  # the later commit's lesson
+        teach = {"weight": "behaviour", "reasons": [("behaviour", "new function")]}
+        with (
+            mock.patch.object(lessons.worth, "classify", return_value=teach),
+            mock.patch.object(lessons, "open_lesson", return_value=0) as opened,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(lessons.check_and_open(repo, shas[0], shas[1]), 0)
+            opened.assert_not_called()
+            self.assertIn("a newer lesson is already open", out.getvalue())
+            self.assertEqual(lessons.check_and_open(repo, shas[1], shas[2]), 0)  # the newest itself still opens
+            opened.assert_called_once()
 
 
 if __name__ == "__main__":

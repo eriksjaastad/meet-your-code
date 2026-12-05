@@ -8,6 +8,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta
@@ -269,6 +270,53 @@ class SnoozeTest(ScheduleCase):
         said = self.tick(at(4, 14))
         self.assertIn("1 held lesson(s) are on commits not in", said)
         self.assertEqual(self.opened, [(self.first, main_two, "snooze")])
+        self.assertEqual(schedule.settings(self.repo)["snooze"]["held"], [[self.first, side]], "kept, not dropped")
+        self.assertIn("1 lesson held from a snooze wait", schedule.describe(self.repo)["snooze"])
+        self.tick(at(4, 14, 30))
+        self.assertEqual(len(self.opened), 1, "nothing new here to open")
+        git(self.repo, *COMMIT[:4], "merge", "-q", "--no-edit", "-X", "theirs", "side")  # the side branch's commits reach this branch
+        merged = git(self.repo, "rev-parse", "HEAD")
+        self.tick(at(4, 15))
+        self.assertEqual(self.opened[1], (self.first, merged, "snooze"))
+        self.assertIsNone(schedule.settings(self.repo)["snooze"])
+
+    def test_a_hook_still_running_when_the_snooze_began_is_inside_the_session(self):
+        second = self.commit("two")  # its hook is still judging it as the snooze starts at `second`
+        schedule.set_snooze(self.repo, timedelta(hours=1), at=at(4, 13))
+        with mock.patch.object(schedule, "now", return_value=at(4, 13, 1)):
+            self.hook(self.first, second)
+        self.tick(at(4, 14))
+        self.assertEqual(self.opened, [(self.first, second, "snooze")])
+
+    def test_a_review_turned_on_during_a_snooze_keeps_what_the_snooze_held(self):
+        schedule.set_snooze(self.repo, timedelta(hours=1), at=at(4, 13))
+        second = self.commit("two")
+        with mock.patch.object(schedule, "now", return_value=at(4, 13, 5)):
+            self.hook(self.first, second)
+        schedule.set_review(self.repo, "daily", time="13:30", at=at(4, 13, 10))  # its baseline is `second`
+        self.tick(at(4, 14))
+        self.assertEqual(self.opened, [(self.first, second, "daily")])
+
+    def test_a_hook_waits_for_a_session_opening_now_and_then_sees_it_covers_its_lesson(self):
+        schedule.set_review(self.repo, "daily", time="18:00", at=at(4, 9))
+        second = self.commit("two")
+        latest = self.repo / ".git" / "meet-your-code-lessons.latest"
+        hook = {}
+
+        def opener(root, start, end, review=None):
+            hook["thread"] = threading.Thread(target=self.hook, args=(self.first, end))
+            hook["thread"].start()
+            time.sleep(0.5)
+            hook["blocked"] = hook["thread"].is_alive()  # the hook waits on the schedule lock
+            latest.write_text(f"{start} {end} {review}\n")  # what open_lesson records
+            return 0
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.tick(self.repo, at(4, 18), opener)
+        hook["thread"].join(20)
+        self.assertTrue(hook["blocked"])
+        self.assertEqual(self.opened, [], "the commit's own lesson never replaced the review")
+        self.assertNotEqual(second, self.first)
 
     def test_uncommitted_code_edits_make_the_session_wait_and_it_opens_once_they_are_committed(self):
         schedule.set_review(self.repo, "daily", time="18:00", at=at(4, 9))
@@ -283,6 +331,28 @@ class SnoozeTest(ScheduleCase):
         git(self.repo, *COMMIT, "-m", "three")
         self.tick(at(4, 18, 30))  # the half-hourly run
         self.assertEqual(self.opened, [(self.first, git(self.repo, "rev-parse", "HEAD"), "daily")])
+
+    def test_every_kind_of_uncommitted_code_edit_makes_a_session_wait(self):
+        schedule.set_review(self.repo, "daily", time="18:00", at=at(4, 9))
+        self.commit("two")
+        (self.repo / "notes.md").write_text("one\n")
+        git(self.repo, "add", "notes.md")
+        git(self.repo, *COMMIT, "-m", "notes")
+        edits = {
+            "an unstaged edit": lambda: (self.repo / "app.py").write_text("def a():\n    return 9\n"),
+            "a new folder of code": lambda: ((self.repo / "pkg").mkdir(), (self.repo / "pkg" / "b.py").write_text("x = 1\n")),
+            "code renamed to text, staged": lambda: git(self.repo, "mv", "app.py", "app.txt"),
+            "a manifest": lambda: (self.repo / "package.json").write_text("{}\n"),
+        }
+        for name, edit in edits.items():
+            with self.subTest(edit=name):
+                edit()
+                self.assertIn("uncommitted edits", self.tick(at(4, 18)))
+                self.assertEqual(self.opened, [])
+                git(self.repo, "reset", "-q", "--hard")
+                git(self.repo, "clean", "-qfd")
+        self.tick(at(4, 18, 30))
+        self.assertEqual(len(self.opened), 1, "clean, it opens")
 
     def test_a_commit_lesson_never_replaces_a_scheduled_session_reaching_the_same_commit(self):
         second = self.commit("two")
@@ -311,6 +381,18 @@ class PresetTest(ScheduleCase):
         insist.set_review(git_dir, "off")
         self.assertIsNone(schedule.settings(self.repo)["daily"])
         self.assertFalse(self.loaded())
+
+    def test_a_failed_hand_over_is_tried_again(self):
+        with mock.patch.object(schedule, "_launchctl", return_value=(5, "Input/output error")), self.assertRaises(OSError):
+            insist.set_review(self.repo / ".git", "daily")
+        insist.set_review(self.repo / ".git", "daily")
+        self.assertEqual(schedule.settings(self.repo)["daily"], schedule.DAILY)
+
+    def test_a_scheduled_sessions_reminder_keeps_its_kind_for_show_me(self):
+        second = self.commit("two")
+        insist.remind(self.repo / ".git", self.first, second, "weekly")
+        self.assertEqual(insist.reminder(self.repo / ".git"), {"from": self.first, "to": second, "session": "weekly"})
+        self.assertTrue(insist.dismiss(self.repo, self.repo / ".git", self.first, second, "seen", "behaviour"))
 
     def test_keeping_the_saved_choice_never_undoes_a_review_set_by_hand(self):
         schedule.set_review(self.repo, "daily", time="07:30", at=at(4, 6))
@@ -355,6 +437,20 @@ class PresetTest(ScheduleCase):
         with contextlib.redirect_stdout(io.StringIO()):
             schedule.tick(fresh, at(5, 18), self.opener)
         self.assertEqual(self.opened, [(empty, git(fresh, "rev-parse", "HEAD"), "daily")])
+
+
+class AgentsFolderTest(unittest.TestCase):
+    def test_with_MEET_YOUR_CODE_AGENTS_the_agent_is_written_there_and_launchd_never_asked(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, {**GIT_ENV, "MEET_YOUR_CODE_AGENTS": str(folder)}))
+        git(repo, "init", "-q")
+        with mock.patch.object(schedule, "_launchctl") as launchctl:
+            schedule.set_review(repo, "daily", time="18:00", at=at(4, 9))
+            self.assertEqual(len(list(folder.glob("*.plist"))), 1)
+            schedule.set_review(repo, "daily")
+        self.assertEqual(list(folder.glob("*.plist")), [])
+        launchctl.assert_not_called()
 
 
 class QuietCountsTest(ScheduleCase):

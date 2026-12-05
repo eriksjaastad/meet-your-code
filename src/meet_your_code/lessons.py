@@ -346,18 +346,24 @@ def check_and_open(root, start, end):
 def _open_or_hold(root, start, end, verdict=None):
     """Open the lesson, or hold it while a snooze runs (#9351) for the one session at the snooze's end; neither when
     a newer lesson or a scheduled session already covers it."""
-    if _superseded(root, end):
-        print(f"meet-your-code: a newer lesson is already open; {end[:12]} is inside it", flush=True)
-        return 0
     try:
-        held = schedule.hold(root, start, end)
+        guard, guarded = schedule.locked(root), True
     except (OSError, ValueError) as exc:  # a lesson opened during a snooze is better than one lost
         print(f"meet-your-code: could not read the snooze ({exc}); opening the lesson", flush=True)
-        held = False
-    if held:
-        print(f"meet-your-code: snoozed; {end[:12]} is held for the session at the snooze's end", flush=True)
-        return 0
-    return open_lesson(root, start, end, verdict=verdict)
+        guard, guarded = contextlib.nullcontext(), False
+    with guard:  # a scheduled session opening now finishes first, and is then seen to cover this lesson
+        if _superseded(root, end):
+            print(f"meet-your-code: a newer lesson is already open; {end[:12]} is inside it", flush=True)
+            return 0
+        try:
+            held = guarded and schedule.hold(root, start, end, lock=False)
+        except (OSError, ValueError) as exc:
+            print(f"meet-your-code: could not read the snooze ({exc}); opening the lesson", flush=True)
+            held = False
+        if held:
+            print(f"meet-your-code: snoozed; {end[:12]} is held for the session at the snooze's end", flush=True)
+            return 0
+        return open_lesson(root, start, end, verdict=verdict)
 
 
 def _superseded(root, end):
@@ -577,7 +583,7 @@ def open_lesson(root, start, end, opener=_open_browser, verdict=None, review=Non
         port = _server_port(root)
         url = lesson_url(port, start, end, review)
         if insistence == "reminder":  # before the range, so a tab that picks the range up finds its reminder too
-            insist.remind(git_dir, start, end)
+            insist.remind(git_dir, start, end, review)
         _record_latest(git_dir, start, end, review)
         # Asked after the restart, so a tab closed meanwhile counts as closed; an open tab still asks the old
         # port, so a server that had to move to another one needs a new tab.

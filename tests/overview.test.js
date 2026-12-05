@@ -1948,7 +1948,7 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
 test("a second change teaches only the new part, after a server restart", { timeout: 90_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "myc-taught-"));
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
   delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
@@ -2017,7 +2017,7 @@ test("a second change teaches only the new part, after a server restart", { time
 test("Teach me: from where I left off moves on, the whole app walks every part, one part opens its lesson", { timeout: 120_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "myc-teachme-"));
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
   delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
@@ -2196,7 +2196,7 @@ test("a scheduled review on the range on show is news, and names itself with its
 test("an open lesson tab shows the next lesson in place and marks it until viewed", { timeout: 120_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "myc-follow-"));
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
   delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
@@ -2397,7 +2397,7 @@ test("mountSettings shows nothing without settings, sends a choice, redraws with
 test("a preset chosen on the page changes how the next lesson reaches you", { timeout: 180_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "myc-insist-"));
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
   delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();

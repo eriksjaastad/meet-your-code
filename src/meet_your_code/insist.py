@@ -79,16 +79,14 @@ def set_review(git_dir, review):
     """Keep the preset's review choice, and when it changes, hand it to the scheduled review (#9351): "daily" turns
     the daily review on (at the time already set, else schedule.DAILY), "off" turns it off. Only a change is handed
     on, so `lessons on` keeping the saved choice never undoes a review set with `lessons review`."""
-    before = read(git_dir)["review"]
-    _write(state_file(git_dir, "review"), review)
-    if review == before:
-        return
-    from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
+    if review != read(git_dir)["review"]:  # saved only once handed on, so a failed hand-over is tried again
+        from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
 
-    if review == "daily":
-        schedule.set_review(git_dir, "daily", time=schedule.settings(git_dir)["daily"] or schedule.DAILY)
-    else:
-        schedule.set_review(git_dir, "daily")
+        if review == "daily":
+            schedule.set_review(git_dir, "daily", time=schedule.settings(git_dir)["daily"] or schedule.DAILY)
+        else:
+            schedule.set_review(git_dir, "daily")
+    _write(state_file(git_dir, "review"), review)
 
 
 def forget(git_dir, checkout_dir):
@@ -121,21 +119,25 @@ def preset_of(values):
     return next((key for key, p in PRESETS.items() if all(p[name] == values.get(name) for name in FIELDS)), None)
 
 
-def remind(git_dir, start, end):
-    """Keep a reminder for the lesson start..end until it is opened or snoozed; a newer lesson's replaces it."""
-    _write(state_file(git_dir, "reminder"), f"{start} {end}")
+def remind(git_dir, start, end, session=None):
+    """Keep a reminder for the lesson start..end (a scheduled session's, #9351, named by `session`) until it is
+    opened or snoozed; a newer lesson's replaces it."""
+    _write(state_file(git_dir, "reminder"), " ".join([start, end, *([session] if session else [])]))
 
 
 def reminder(git_dir):
-    """The lesson range a reminder waits on, as {"from", "to"}, or None when none waits (OSError for a broken file)."""
+    """The lesson range a reminder waits on, as {"from", "to"} and "session" for a scheduled one (#9351), or None
+    when none waits (OSError for a broken file)."""
     path = state_file(git_dir, "reminder")
     try:
-        start, end = path.read_text().split()
+        start, end, *session = path.read_text().split()
     except FileNotFoundError:  # governance: allow-silent SF002: no file means no reminder waits
         return None
     except ValueError:
         raise OSError(f"{path} does not hold one lesson range") from None
-    return {"from": start, "to": end}
+    if len(session) > 1:
+        raise OSError(f"{path} does not hold one lesson range")
+    return {"from": start, "to": end, **({"session": session[0]} if session else {})}
 
 
 def waiting(git_dir, settings_dir):
@@ -154,7 +156,8 @@ def dismiss(root, git_dir, start, end, action, threshold):
     stays, so a click on a page that had not caught up yet never clears it. Whether one was ended."""
     if action not in ("seen", "later"):
         raise ValueError(f"unknown action {action!r}")
-    if reminder(git_dir) != {"from": start, "to": end}:
+    waiting = reminder(git_dir)
+    if not waiting or (waiting["from"], waiting["to"]) != (start, end):
         return False
     if action == "later":  # queued before it ends, so a failed write keeps the reminder for another try
         snooze(root, start, end, threshold)

@@ -26,7 +26,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from meet_your_code import learning, lessons, worth
+from meet_your_code import changes, learning, lessons, worth
 
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _FULL = dict(zip(DAYS, ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"), strict=True))
@@ -248,8 +248,9 @@ def _times(state):
 
 
 def agents_dir():
-    """Where launchd looks for this user's agents."""
-    return Path.home() / "Library" / "LaunchAgents"
+    """Where launchd looks for this user's agents, or MEET_YOUR_CODE_AGENTS (tests and checks: the agent file is
+    written there and launchd is never asked, as MEET_YOUR_CODE_OPEN=print opens no browser)."""
+    return Path(os.environ.get("MEET_YOUR_CODE_AGENTS") or Path.home() / "Library" / "LaunchAgents")
 
 
 def label(git_dir):
@@ -271,10 +272,12 @@ def _agent(git_dir, state):
     run of the agent itself: unloading a job stops it."""
     name = label(git_dir)
     plist = agents_dir() / f"{name}.plist"
-    if state is not None and sys.platform != "darwin":
+    written_only = bool(os.environ.get("MEET_YOUR_CODE_AGENTS"))
+    launchd = sys.platform == "darwin" and not written_only
+    if state is not None and sys.platform != "darwin" and not written_only:
         raise OSError("scheduled lessons use launchd, which only macOS has")
     service = f"gui/{os.getuid()}/{name}"
-    if sys.platform == "darwin" and _launchctl("print", service)[0] == 0:
+    if launchd and _launchctl("print", service)[0] == 0:
         code, said = _launchctl("bootout", service)
         if code != 0:
             raise OSError(f"launchctl could not unload {name}: {said}")
@@ -297,15 +300,22 @@ def _agent(git_dir, state):
             "StandardOutPath": log,
             "StandardErrorPath": log,
         }, out)
-    code, said = _launchctl("bootstrap", f"gui/{os.getuid()}", str(plist))
+    code, said = _launchctl("bootstrap", f"gui/{os.getuid()}", str(plist)) if launchd else (0, "")
     if code != 0:
         raise OSError(f"launchctl could not load {plist}: {said}")
 
 
-def hold(root, start, end):
-    """While a snooze runs, hold the lesson start..end for its end instead of opening it; whether it was held."""
+def locked(root):
+    """The schedule lock of `root`'s repository. A hook checks whether a scheduled session covers its lesson, and
+    opens or holds it, inside it; `tick` opens a session inside it: so neither replaces the other's lesson."""
+    return _locked(_git_dir(root))
+
+
+def hold(root, start, end, lock=True):
+    """While a snooze runs, hold the lesson start..end for its end instead of opening it; whether it was held.
+    `lock=False` when the caller already holds `locked(root)`."""
     git_dir = _git_dir(root)
-    with _locked(git_dir):
+    with _locked(git_dir) if lock else contextlib.nullcontext():
         state = _read(git_dir)
         snooze = state["snooze"]
         if not snooze or datetime.fromisoformat(snooze["until"]) <= now():
@@ -344,20 +354,24 @@ def due(state, when):
 
 
 def _uncommitted_code(root):
-    """The code files with uncommitted edits (or new and not yet added): a lesson drawn now could not show what the
-    commits changed (changes.py says "uncommitted"), so a scheduled session waits for them to be committed."""
-    said = lessons._git(root, "status", "--porcelain", "-z")
-    if said is None:
-        raise OSError(f"git status failed in {root}")
-    paths = [entry[3:] for entry in said.split("\0") if len(entry) > 3]
-    return [path for path in paths if worth.kind(path) in ("python", "javascript", "page", "manifest")]
+    """The code files with uncommitted edits (or new and not yet added), by the status the overview's own snapshot
+    reads: a lesson drawn now could not show what the commits changed (changes.py says "uncommitted"), so a
+    scheduled session waits for them to be committed."""
+    return [path for path in changes.snapshot(root)["dirty"] if worth.kind(path) in ("python", "javascript", "page", "manifest")]
+
+
+def _ancestor(root, commit, of):
+    return lessons._git(root, "merge-base", "--is-ancestor", commit, of) is not None
 
 
 def tick(root, when=None, opener=None):
     """What launchd runs at each time, at login and every half hour: end a snooze that is over and open what it held,
     and open the review that is due, in one session; open nothing when nothing changed. Saved only once the session
     opened, under the lock, so a second run finds nothing left to do, and a failed or waiting one is tried again at
-    the next run. With uncommitted code edits it waits, since the lesson could not show the commits' parts then."""
+    the next run. With uncommitted code edits it waits, since the lesson could not show the commits' parts then.
+    The session starts at the oldest of the last review, the snooze's start and every held lesson's start, so a hook
+    still running when the snooze began, or one that finished out of order, is inside it. A lesson held on commits
+    this checkout's branch does not hold stays held until they reach it."""
     when = when or now()
     git_dir = _git_dir(root)
     with _locked(git_dir):
@@ -375,19 +389,26 @@ def tick(root, when=None, opener=None):
                 _write(git_dir, state)
             return 0
         head = _head(root)
-        if review:
-            start = state["last"]["commit"]
-            if lessons._git(root, "cat-file", "-e", f"{start}^{{commit}}") is None:
-                # The last review's commit is gone (rewritten history): start from the newest one before it.
-                start = lessons._git(root, "rev-list", "-1", f"--before={state['last']['at']}", "HEAD") or start
-        else:
-            review = "snooze"
-            start = snooze.get("start") or held[0][0]
-        # A lesson held on a branch or worktree whose commits HEAD here does not hold cannot be in this session.
-        apart = [end for _, end in held if lessons._git(root, "merge-base", "--is-ancestor", end, head) is None]
+        covered = [pair for pair in held if _ancestor(root, pair[1], head)]
+        apart = [pair for pair in held if pair not in covered]
         if apart:
             print(f"meet-your-code: {len(apart)} held lesson(s) are on commits not in {root}'s current branch "
-                  f"({', '.join(end[:12] for end in apart)}); they are not in this session", flush=True)
+                  f"({', '.join(end[:12] for _, end in apart)}); they stay held until those commits reach it", flush=True)
+        starts = [pair[0] for pair in covered]
+        if covered and snooze.get("start"):
+            starts.append(snooze["start"])
+        if review:
+            last = state["last"]["commit"]
+            if lessons._git(root, "cat-file", "-e", f"{last}^{{commit}}") is None:
+                # The last review's commit is gone (rewritten history): start from the newest one before it.
+                last = lessons._git(root, "rev-list", "-1", f"--before={state['last']['at']}", "HEAD") or last
+            starts.append(last)
+        if not starts:
+            return 0  # only lessons held on another branch: nothing to open here yet
+        review = review or "snooze"
+        start = lessons._git(root, "merge-base", "--octopus", *starts) if len(starts) > 1 else starts[0]
+        if start is None:
+            raise OSError(f"git found no commit the session's starts {', '.join(s[:12] for s in starts)} share")
         if start != head:
             waiting = _uncommitted_code(root)
             if waiting:
@@ -401,7 +422,7 @@ def tick(root, when=None, opener=None):
             print(f"meet-your-code: nothing changed since {start[:12]}; no {review} lesson", flush=True)
         if review in REVIEWS:
             state["last"] = {"at": when.isoformat(timespec="seconds"), "commit": head}
-        state["snooze"] = None
+        state["snooze"] = {**snooze, "held": apart} if apart else None
         _write(git_dir, state)
     return 0
 
@@ -444,7 +465,9 @@ def describe(cwd="."):
         since = (state["last"] or {}).get("at", "?")
         found["review"] = f"meet-your-code: review {', '.join(reviews)}; the next covers changes since {since}."
     snooze = state["snooze"]
+    held = len((snooze or {}).get("held", []))
     if snooze and datetime.fromisoformat(snooze["until"]) > now():
-        held = len(snooze["held"])
         found["snooze"] = f"meet-your-code: snoozed until {snooze['until']}, {held} lesson{'' if held == 1 else 's'} held."
+    elif held:
+        found["snooze"] = f"meet-your-code: {held} lesson{'' if held == 1 else 's'} held from a snooze wait for their commits to reach this branch."
     return found

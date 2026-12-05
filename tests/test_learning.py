@@ -1,5 +1,6 @@
 """The learning log (#9327): one line per merge question, answered or skipped, written through the local server."""
 
+import fcntl
 import http.client
 import json
 import os
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from meet_your_code import learning
+from meet_your_code import changes, learning
 from meet_your_code.server import OverviewServer
 from test_changes import MergeCase, commit
 
@@ -52,7 +53,7 @@ class LearningLogTest(MergeCase):
         return {"from": self.start, "to": self.end, "question_id": self.qid, "outcome": "skipped", **extra}
 
     def lines(self):
-        return [json.loads(line) for line in self.log.read_text().splitlines()]
+        return [json.loads(line) for line in self.log.read_text().split("\n") if line]
 
     def test_an_answer_is_coached_and_logged_as_one_line_with_counts_and_no_code(self):
         status, said = self.post(self.body(outcome="answered", answer="  alpha doubles what the shared helper returns  "))
@@ -116,10 +117,58 @@ class LearningLogTest(MergeCase):
         self.assertEqual(self.log.read_bytes(), first)
         (self.root / "beta.py").write_text("def main():\n    return 3\n")
         later = commit(self.root, "second merge")
-        self.assertEqual(self.post(self.body(**{"from": self.end, "to": later}, outcome="answered", answer="b"))[0], 200)
+        # The next merge restarts the server on the newer code; a tab left from the first merge is refused.
+        newer = self.serve(changes.snapshot(self.root))
+        status, said = self.post(self.body(outcome="answered", answer="old tab", **{"from": self.end, "to": self.end}), server=newer)
+        self.assertEqual(status, 409)
+        self.assertIn("earlier merge", said["error"])
+        self.assertEqual(self.post(self.body(**{"from": self.end, "to": later}, outcome="answered", answer="b"), server=newer)[0], 200)
         text = self.log.read_bytes()
         self.assertTrue(text.startswith(first), "earlier lines are never rewritten")
         self.assertEqual(text.count(b"\n"), 2)
+
+    def test_an_answer_with_unicode_line_separators_is_read_back(self):
+        answer = "it doubles then returns\u0085done \U0001f600"
+        self.assertEqual(self.post(self.body(outcome="answered", answer=answer))[0], 200)
+        self.assertEqual(self.changes_json()["asked"]["outcome"], "answered")
+        self.assertEqual(self.post(self.body())[0], 409, "still one question per merge")
+        self.assertEqual(self.lines()[0]["answer"], answer)
+
+    def test_a_line_an_earlier_crash_left_unfinished_does_not_swallow_the_next(self):
+        self.home.mkdir(parents=True)
+        self.log.write_bytes(b'{"date": "x", "repo": "/r", "fr')  # cut off mid-line
+        self.assertEqual(self.post(self.body())[0], 200)
+        self.assertEqual(self.changes_json()["asked"]["outcome"], "skipped")
+        self.assertTrue(self.log.read_bytes().startswith(b'{"date": "x", "repo": "/r", "fr\n'), "the fragment is kept, ended")
+
+    def test_another_server_holding_the_log_makes_this_one_wait_then_see_its_line(self):
+        self.home.mkdir(parents=True)
+        other = open(self.log, "a")  # another process's server, mid-save
+        self.addCleanup(other.close)
+        fcntl.flock(other, fcntl.LOCK_EX)
+        done = []
+        waiting = threading.Thread(target=lambda: done.append(self.post(self.body())))
+        waiting.start()
+        waiting.join(0.5)
+        self.assertEqual(done, [], "no check or write while the other server holds the log")
+        other.write(json.dumps({"repo": str(self.root.resolve()), "from": self.start, "to": self.end, "outcome": "answered"}) + "\n")
+        other.flush()
+        fcntl.flock(other, fcntl.LOCK_UN)
+        waiting.join(10)
+        self.assertEqual(done[0][0], 409, "it reads the other server's line before deciding")
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_an_answer_is_coached_offline_even_when_a_model_is_set_up(self):
+        refuse = mock.Mock(side_effect=AssertionError("a model was asked"))
+        self.enterContext(mock.patch("meet_your_code.connections.ClaudeCLI.__call__", refuse))
+        self.enterContext(mock.patch("meet_your_code.connections.OpenRouter.__call__", refuse))
+        for setting in ("claude", "1"):
+            with self.subTest(setting=setting), mock.patch.dict(os.environ, {"MEET_YOUR_CODE_MODEL": setting}):
+                status, said = self.post(self.body(outcome="answered", answer="alpha doubles it"))
+                self.assertEqual(status, 200)
+                self.assertEqual(said["check"]["source"], "curriculum")
+                self.log.write_text("")  # the same merge again, for the next setting
+        refuse.assert_not_called()
 
     def test_the_log_lives_under_meet_your_code_home_else_the_home_folder(self):
         self.assertEqual(learning.log_path(), self.log)

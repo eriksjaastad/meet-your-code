@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from meet_your_code import changes, learning, teach, teacher
-from meet_your_code.connections import ConnectionFailed
+from meet_your_code.connections import ConnectionFailed, Mock
 from meet_your_code.state import PlanError
 
 PAGE = Path(__file__).with_name("page")
@@ -126,7 +126,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def lesson_log(self):
         """Log a merge question's answer or skip to the learning log on this computer (#9327). An answer is
-        coached first by the same teach-back check as Practice your answer, and its counts are what is logged."""
+        coached first by the same teach-back check as Practice your answer, offline whatever MEET_YOUR_CODE_MODEL
+        says, so nothing leaves the computer; its counts are what is logged."""
         snap = self.server.git
         if snap is None or "error" in snap:  # merge lessons need the repository the overview was drawn from
             return self.send_error(404)
@@ -135,14 +136,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         def coach(question_id, answer):
-            return teacher.check_teach_back(
-                self.server.teach_packet, question_id, answer, connection=self.server.teacher_connection
-            )
+            return teacher.check_teach_back(self.server.teach_packet, question_id, answer, connection=Mock())
 
         try:
-            result = learning.record(self.server.teach_packet, Path(snap["root"]).resolve(), data, coach)
+            result = learning.record(self.server.teach_packet, Path(snap["root"]).resolve(), snap.get("head"), data, coach)
         except learning.AlreadyAsked as exc:
             return self._write_json(409, {"error": str(exc), "asked": exc.asked})
+        except learning.Stale as exc:
+            return self._write_json(409, {"error": str(exc)})
         except (PlanError, ConnectionFailed) as exc:
             return self._write_json(400, {"error": str(exc)})
         except OSError as exc:

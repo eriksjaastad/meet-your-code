@@ -6,6 +6,7 @@ missed and wrong. Never code text or file contents: the coaching's own text name
 its counts are kept. `~/.meet-your-code/learning-log.jsonl`, or under MEET_YOUR_CODE_HOME.
 """
 
+import fcntl
 import json
 import os
 import threading
@@ -18,7 +19,9 @@ from meet_your_code.state import PlanError
 OUTCOMES = ("answered", "skipped")
 MAX_ANSWER = 4000  # the answer box's own maxlength
 LOG_NAME = "learning-log.jsonl"
-_LOCK = threading.Lock()  # one server's threads: the check for an earlier line and the append happen together
+# The check for an earlier line and the append happen together: a thread lock for this server's threads,
+# and a lock on the log file itself for another server on the same checkout (flock is per open file).
+_LOCK = threading.Lock()
 
 
 def log_path():
@@ -34,7 +37,7 @@ def _lines(path):
     except FileNotFoundError:  # governance: allow-silent SF002: no log yet means nothing was asked yet
         return []
     entries = []
-    for line in text.splitlines():
+    for line in text.split("\n"):  # the record delimiter only: an answer may hold U+2028 and the like
         try:
             entry = json.loads(line)
         except ValueError:  # governance: allow-silent SF002: a line another program broke is not this merge's answer
@@ -69,16 +72,15 @@ def _summary(check):
     }
 
 
-def _append(path, entry):
-    """Add `entry` as one line with a single write, so a crash leaves a whole line or none."""
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+def _append(fd, path, entry):
+    """Add `entry` as one line with a single write, so a crash leaves a whole line or none. A line an earlier
+    crash left unfinished is ended first, so this one is still read back."""
     line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    try:
-        if os.write(fd, line) != len(line):
-            raise OSError(f"the learning log at {path} took only part of the line")
-    finally:
-        os.close(fd)
+    size = os.fstat(fd).st_size
+    if size and os.pread(fd, 1, size - 1) != b"\n":
+        line = b"\n" + line
+    if os.write(fd, line) != len(line):
+        raise OSError(f"the learning log at {path} took only part of the line")
 
 
 def validate(packet, body):
@@ -108,31 +110,40 @@ def validate(packet, body):
     return start, end, lesson, outcome, answer and answer.strip()
 
 
-def record(packet, root, body, coach):
-    """Log one answer or skip for a merge question; `coach(question_id, answer)` is the teach-back check.
+def record(packet, root, head, body, coach):
+    """Log one answer or skip for a merge question; `coach(question_id, answer)` is the teach-back check and
+    `head` the commit the overview (and so the question) was drawn from.
     Returns {"asked": ..., "check": result or None}. A merge already in the log is refused (one question per
     merge), and an answer whose coaching failed is not logged, so it can be answered again."""
     start, end, lesson, outcome, answer = validate(packet, body)
-    root = str(root)
+    if end != head:  # a tab from an earlier merge, after the next one restarted the server on newer code
+        raise Stale("this page is from an earlier merge than the code now shown; reload it")
+    path = log_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _LOCK:
-        earlier = asked(root, start, end)
-        if earlier is not None:
-            raise AlreadyAsked(earlier)
-        check = coach(lesson["id"], answer) if outcome == "answered" else None
-        entry = {
-            "date": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "repo": root,
-            "from": start,
-            "to": end,
-            "component": {"kind": lesson.get("kind"), "language": lesson.get("language"), "name": lesson.get("name")},
-            "question_id": lesson["id"],
-            "question": lesson.get("question"),
-            "outcome": outcome,
-        }
-        if check is not None:
-            entry["answer"] = answer
-            entry["coaching"] = _summary(check)
-        _append(log_path(), entry)
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            earlier = asked(root, start, end)
+            if earlier is not None:
+                raise AlreadyAsked(earlier)
+            check = coach(lesson["id"], answer) if outcome == "answered" else None
+            entry = {
+                "date": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "repo": str(root),
+                "from": start,
+                "to": end,
+                "component": {"kind": lesson.get("kind"), "language": lesson.get("language"), "name": lesson.get("name")},
+                "question_id": lesson["id"],
+                "question": lesson.get("question"),
+                "outcome": outcome,
+            }
+            if check is not None:
+                entry["answer"] = answer
+                entry["coaching"] = _summary(check)
+            _append(fd, path, entry)
+        finally:
+            os.close(fd)  # lets go of the file lock too
     return {"asked": {key: entry[key] for key in ("outcome", "question")}, "check": check}
 
 
@@ -142,3 +153,7 @@ class AlreadyAsked(Exception):
     def __init__(self, earlier):
         super().__init__("this merge's question was already answered or skipped")
         self.asked = earlier
+
+
+class Stale(Exception):
+    """The answer is for a merge older than the code the server now shows."""

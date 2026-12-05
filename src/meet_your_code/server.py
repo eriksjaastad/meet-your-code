@@ -180,7 +180,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.server.teach_packet is None:
             return self.send_error(404)
         snap = self.server.git
-        root = Path(snap["root"]).resolve() if snap and "error" not in snap else None
+        if snap is not None and "error" in snap:  # git could not say which repository this is: not an empty history
+            return self._write_json(500, {"error": f"could not read this folder's git repository: {snap['error']}"})
+        root = None if snap is None else Path(snap["root"]).resolve()
         try:
             found = learning.summary(root, self.server.teach_packet.get("lessons") or [])
         except OSError as exc:

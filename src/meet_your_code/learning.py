@@ -167,11 +167,13 @@ def _when(entry):
 
 
 def _coached(entry):
-    """An answered entry's coaching counts {right, missed, wrong}, or None when it carries none to count."""
+    """An answered entry's coaching counts {named, missed}, or None when it carries none to count.
+    Merge answers are coached offline (verdict not_checked): that check counts the facts an answer named
+    and missed, and leaves right and wrong empty, since only a model judges those."""
     coaching = entry.get("coaching") if entry.get("outcome") == "answered" else None
     if not isinstance(coaching, dict):
         return None
-    counts = {key: coaching.get(key) for key in ("right", "missed", "wrong")}
+    counts = {key: coaching.get(key) for key in ("named", "missed")}
     if not all(type(n) is int and n >= 0 for n in counts.values()):
         return None
     return counts
@@ -180,7 +182,7 @@ def _coached(entry):
 def summary(root, lessons):
     """The "Am I learning?" view (#9328), from the log alone: repository `root`'s lessons (None outside git)
     per week (weeks start Monday, in the time zone each line was written in), answered and skipped, the
-    coaching counts of the answered ones, the part lessons in `lessons` never asked about, and one total
+    facts the coaching found named and missed in the answered ones, the part lessons in `lessons` never asked about, and one total
     across every repository. A line with no known outcome or readable date is counted, never shown."""
     entries, passed = _lines(log_path())
     dated = []
@@ -195,7 +197,7 @@ def summary(root, lessons):
     for when, entry in mine:
         start = (when.date() - timedelta(days=when.weekday())).isoformat()
         week = weeks.setdefault(
-            start, {"week": start, "shown": 0, "answered": 0, "skipped": 0, "coached": 0, "right": 0, "missed": 0, "wrong": 0}
+            start, {"week": start, "shown": 0, "answered": 0, "skipped": 0, "coached": 0, "named": 0, "missed": 0}
         )
         week["shown"] += 1
         week[entry["outcome"]] += 1

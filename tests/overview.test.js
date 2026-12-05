@@ -722,9 +722,9 @@ function sampleLearning() {
     repo: "/r/<mine>",
     shown: 6,
     weeks: [
-      { week: "2026-11-16", shown: 3, answered: 2, skipped: 1, coached: 2, right: 3, missed: 3, wrong: 1 },
-      { week: "2026-11-23", shown: 1, answered: 0, skipped: 1, coached: 0, right: 0, missed: 0, wrong: 0 },
-      { week: "2026-11-30", shown: 2, answered: 2, skipped: 0, coached: 1, right: 3, missed: 0, wrong: 0 },
+      { week: "2026-11-16", shown: 3, answered: 2, skipped: 1, coached: 2, named: 3, missed: 4 },
+      { week: "2026-11-23", shown: 1, answered: 0, skipped: 1, coached: 0, named: 0, missed: 0 },
+      { week: "2026-11-30", shown: 2, answered: 2, skipped: 0, coached: 1, named: 3, missed: 0 },
     ],
     parts: 4,
     never_asked: [
@@ -741,10 +741,12 @@ test("Am I learning? shows this project's weeks, coaching per answer, parts neve
   assert.ok(html.includes(`aria-label="${LEARNING_TITLE}"`));
   assert.ok(html.includes("<strong>6 lessons</strong> in this project: 4 answered, 2 skipped."));
   assert.equal((html.match(/<tr><th scope="row">/g) || []).length, 3, "one table row per week");
-  assert.ok(html.includes('<th scope="row">Nov 16</th><td>3</td><td>2</td><td>1</td><td>1.5</td><td>1.5</td><td>0.5</td>'), "per answered lesson");
-  assert.ok(html.includes('<th scope="row">Nov 23</th><td>1</td><td>0</td><td>1</td><td>–</td><td>–</td><td>–</td>'), "a week of skips has no coaching");
+  assert.ok(html.includes('<th scope="row">Nov 16</th><td>3</td><td>2</td><td>1</td><td>1.5</td><td>2</td></tr>'), "per answered lesson");
+  assert.ok(html.includes('<th scope="row">Nov 23</th><td>1</td><td>0</td><td>1</td><td>–</td><td>–</td></tr>'), "a week of skips has no coaching");
   assert.ok(html.includes("<title>Week of Nov 16: 2 answered</title>"), "each bar says what it is on hover");
-  assert.ok(html.includes("<title>Week of Nov 30: 3 right per answer (1 answer)</title>"));
+  assert.ok(html.includes("<title>Week of Nov 30: 3 named per answer (1 answer)</title>"));
+  assert.ok(html.includes("it does not judge right or wrong"), "the offline check's counts are not called scores");
+  assert.equal(/right per answer|wrong per answer/i.test(html), false);
   assert.equal((html.match(/<svg class="ov-chart"/g) || []).length, 2);
   assert.ok(html.includes("Parts never asked about (2 of 4)"));
   assert.ok(html.includes("&lt;go&gt;"), "names escaped");
@@ -764,7 +766,7 @@ test("Am I learning? with no lessons says so plainly; a failed read says why", (
   assert.equal(empty.includes("could not be read"), false);
   assert.ok(renderLearning({ ...sampleLearning(), repo: null }).includes("not a git repository"));
   const failed = renderLearning({ error: "could not read the learning log: <x>" });
-  assert.ok(failed.includes('role="alert">Could not read the learning log: could not read the learning log: &lt;x&gt;'));
+  assert.ok(failed.includes('role="alert">Could not show it: could not read the learning log: &lt;x&gt;'));
   const garbled = renderLearning({ shown: "6", weeks: "x", never_asked: [null, { name: 3 }], all_repos: null, passed_over: -1 });
   assert.ok(garbled.includes(NO_LESSONS), "fields of the wrong type are read as nothing, never thrown on");
 });

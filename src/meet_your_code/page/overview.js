@@ -1361,7 +1361,7 @@ export const NO_LESSONS = "No lessons yet: they start after your next merge.";
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 // Validated with the dataviz palette checker (CVD and normal-vision separation); the table carries every number.
 const OUTCOME_FILL = { answered: "#2f5fb3", skipped: "#d9a62e" };
-const COACH_FILL = { right: "#3f9a6b", missed: "#d9a62e", wrong: "#c8553d" };
+const COACH_FILL = { named: "#3f9a6b", missed: "#d9a62e" };
 
 const count = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
 
@@ -1407,14 +1407,14 @@ function legend(fills, labels) {
 const perAnswer = (n, coached) => (coached ? Math.round((n / coached) * 10) / 10 : 0);
 
 /** The "Am I learning?" view (#9328) from `/learning.json`: this project's lessons per week, answered vs skipped,
- * the coaching counts per answered lesson, the parts never asked about, and the total across projects. */
+ * the facts named and missed per answered lesson, the parts never asked about, and the total across projects. */
 export function renderLearning(found) {
   const head = `<div class="ov-breadcrumb"><button type="button" class="ov-back-btn" data-action="close-learning">&larr; Back</button></div>
     <h2 class="ov-section-head">${esc(LEARNING_TITLE)}</h2>
     <p class="ov-card-meta">From the learning log on this computer: one line per merge question, answered or skipped. Nothing leaves this computer.</p>`;
   const wrap = (body) => `<section class="ov-learning" aria-label="${esc(LEARNING_TITLE)}">${head}${body}</section>`;
   if (!found || found.pending) return wrap(`<p class="ov-card-meta" role="status">Reading the log…</p>`);
-  if (found.error) return wrap(`<p class="ov-error" role="alert">Could not read the learning log: ${esc(found.error)}</p>`);
+  if (found.error) return wrap(`<p class="ov-error" role="alert">Could not show it: ${esc(found.error)}</p>`);
   const weeks = list(found.weeks).filter((w) => w && typeof w === "object");
   const shown = count(found.shown);
   const answered = weeks.reduce((n, w) => n + count(w.answered), 0);
@@ -1439,25 +1439,25 @@ export function renderLearning(found) {
           coached.map((w) => {
             const c = count(w.coached);
             const seg = (key) => [key, perAnswer(count(w[key]), c), `Week of ${label(w)}: ${perAnswer(count(w[key]), c)} ${key} per answer (${plural(c, "answer", "answers")})`];
-            return [label(w), [seg("right"), seg("missed"), seg("wrong")], `${perAnswer(count(w.right), c)} right`];
+            return [label(w), [seg("named"), seg("missed")], perAnswer(count(w.named), c)];
           }),
           COACH_FILL,
-          "Coaching per answered lesson, by week: facts right, missed and wrong"
-        ) + legend(COACH_FILL, { right: "Right", missed: "Missed", wrong: "Wrong" })
+          "Facts named and missed per answered lesson, by week"
+        ) + legend(COACH_FILL, { named: "Named", missed: "Missed" })
       : `<p class="ov-card-meta">No coached answers yet: skipped questions have no coaching.</p>`;
     const rows = weeks
       .map((w) => {
         const c = count(w.coached);
         const cell = (key) => (c ? perAnswer(count(w[key]), c) : "–");
-        return `<tr><th scope="row">${esc(label(w))}</th><td>${count(w.shown)}</td><td>${count(w.answered)}</td><td>${count(w.skipped)}</td><td>${cell("right")}</td><td>${cell("missed")}</td><td>${cell("wrong")}</td></tr>`;
+        return `<tr><th scope="row">${esc(label(w))}</th><td>${count(w.shown)}</td><td>${count(w.answered)}</td><td>${count(w.skipped)}</td><td>${cell("named")}</td><td>${cell("missed")}</td></tr>`;
       })
       .join("");
     body = `<p class="ov-learning-total"><strong>${esc(plural(shown, "lesson", "lessons"))}</strong> in this project: ${answered} answered, ${skipped} skipped.</p>
       <h3 class="ov-changes-sub">Lessons per week</h3>${lessons}${legend(OUTCOME_FILL, { answered: "Answered", skipped: "Skipped" })}
       <h3 class="ov-changes-sub">Coaching on your answers</h3>
-      <p class="ov-card-meta">Facts per answered lesson, as the offline teach-back check counted them.</p>${coaching}
+      <p class="ov-card-meta">Facts from the code your answer named and missed, per answered lesson. The offline check counts them; it does not judge right or wrong. The number over each bar is facts named.</p>${coaching}
       <div class="ov-table-wrap"><table class="ov-learning-table"><caption>Each week, starting Monday</caption>
-        <thead><tr><th scope="col">Week of</th><th scope="col">Shown</th><th scope="col">Answered</th><th scope="col">Skipped</th><th scope="col">Right per answer</th><th scope="col">Missed per answer</th><th scope="col">Wrong per answer</th></tr></thead>
+        <thead><tr><th scope="col">Week of</th><th scope="col">Shown</th><th scope="col">Answered</th><th scope="col">Skipped</th><th scope="col">Named per answer</th><th scope="col">Missed per answer</th></tr></thead>
         <tbody>${rows}</tbody></table></div>`;
   }
   const never = list(found.never_asked).filter((p) => typeof p?.name === "string");

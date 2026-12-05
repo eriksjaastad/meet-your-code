@@ -230,15 +230,21 @@ class LearningLogTest(MergeCase):
         self.assertEqual(status, 200)
         self.assertEqual((found["repo"], found["shown"], found["weeks"]), (str(self.root.resolve()), 0, []))
         self.assertEqual(found["parts"], 6)
-        self.post(self.body())
+        # The real path: an answer coached by the offline check, logged, then read back as its counts.
+        said = self.post(self.body(outcome="answered", answer="alpha doubles what the shared helper returns"))[1]
         found = self.learning_json()[1]
-        self.assertEqual((found["shown"], found["weeks"][0]["skipped"], found["parts"]), (1, 1, 6))
+        [week] = found["weeks"]
+        self.assertEqual((found["shown"], week["answered"], week["coached"], found["parts"]), (1, 1, 1, 6))
+        self.assertEqual((week["named"], week["missed"]), (len(said["check"]["named"]), len(said["check"]["missed"])))
+        self.assertGreater(week["named"] + week["missed"], 0, "the offline check counts facts named and missed")
+        self.assertNotIn("right", week, "the offline check never judges right or wrong, so they are not shown as zero")
         self.assertNotIn({"kind": "component", "language": "python", "name": "alpha"}, found["never_asked"])
         self.assertEqual(len(found["never_asked"]), 5)
-        for snap in (None, {"error": "git failed"}):
-            with self.subTest(snap=snap):
-                status, found = self.learning_json(self.serve(snap))
-                self.assertEqual((status, found["repo"], found["shown"], found["all_repos"]["shown"]), (200, None, 0, 1))
+        status, found = self.learning_json(self.serve(None))  # not a git repository: no lessons here, the total still
+        self.assertEqual((status, found["repo"], found["shown"], found["all_repos"]["shown"]), (200, None, 0, 1))
+        status, found = self.learning_json(self.serve({"error": "git timed out"}))
+        self.assertEqual(status, 500, "git failing is not an empty history")
+        self.assertIn("git timed out", found["error"])
         self.log.unlink()  # governance: allow-delete DS001: this test's own temporary log, swapped for a folder
         self.log.mkdir()
         status, found = self.learning_json()
@@ -263,8 +269,9 @@ def line(date, repo, qid, outcome, coaching=None):
     return json.dumps(entry)
 
 
-def coached(right, missed, wrong):
-    return {"source": "curriculum", "verdict": "not_checked", "right": right, "missed": missed, "wrong": wrong, "named": 0}
+def coached(named, missed):
+    """Coaching counts as the offline check writes them: facts named and missed; right and wrong never judged."""
+    return {"source": "curriculum", "verdict": "not_checked", "right": 0, "missed": missed, "wrong": 0, "named": named}
 
 
 class SummaryTest(unittest.TestCase):
@@ -280,27 +287,27 @@ class SummaryTest(unittest.TestCase):
 
     def test_lessons_per_week_answered_skipped_and_coaching_for_this_repository_only(self):
         self.write(
-            line("2026-11-17T10:00:00-08:00", MINE, "component:python:alpha", "answered", coached(2, 1, 0)),
+            line("2026-11-17T10:00:00-08:00", MINE, "component:python:alpha", "answered", coached(2, 1)),
             line("2026-11-19T10:00:00-08:00", MINE, "component:python:beta", "skipped"),
-            line("2026-11-22T23:30:00-08:00", MINE, "component:python:alpha", "answered", coached(1, 2, 1)),  # Sunday
+            line("2026-11-22T23:30:00-08:00", MINE, "component:python:alpha", "answered", coached(1, 2)),  # Sunday
             line("2026-11-23T08:00:00-08:00", MINE, "shared:python:helpers.py", "skipped"),  # Monday: the next week
-            line("2026-12-01T09:00:00-08:00", MINE, "component:python:alpha", "answered", coached(3, 0, 0)),
-            line("2026-12-02T09:00:00-08:00", OTHER, "component:javascript:go", "answered", coached(1, 0, 0)),
+            line("2026-12-01T09:00:00-08:00", MINE, "component:python:alpha", "answered", coached(3, 0)),
+            line("2026-12-02T09:00:00-08:00", OTHER, "component:javascript:go", "answered", coached(1, 0)),
             "not json",
             "[1]",
             line("2026-12-02T10:00:00-08:00", MINE, "component:javascript:go", "maybe"),  # unknown outcome
             line("someday", MINE, "component:python:alpha", "answered"),  # no readable date
-            line("2026-12-03T09:00:00-08:00", MINE, "component:python:alpha", "answered", {"right": "3"}),  # counts unreadable
+            line("2026-12-03T09:00:00-08:00", MINE, "component:python:alpha", "answered", {"named": "3", "missed": 0}),  # counts unreadable
             "",
         )
         found = learning.summary(Path(MINE), LESSONS)
-        week = lambda start, shown, answered, skipped, c, r, m, w: {
-            "week": start, "shown": shown, "answered": answered, "skipped": skipped, "coached": c, "right": r, "missed": m, "wrong": w,
+        week = lambda start, shown, answered, skipped, c, n, m: {
+            "week": start, "shown": shown, "answered": answered, "skipped": skipped, "coached": c, "named": n, "missed": m,
         }
         self.assertEqual(found["weeks"], [
-            week("2026-11-16", 3, 2, 1, 2, 3, 3, 1),
-            week("2026-11-23", 1, 0, 1, 0, 0, 0, 0),
-            week("2026-11-30", 2, 2, 0, 1, 3, 0, 0),
+            week("2026-11-16", 3, 2, 1, 2, 3, 3),
+            week("2026-11-23", 1, 0, 1, 0, 0, 0),
+            week("2026-11-30", 2, 2, 0, 1, 3, 0),
         ])
         self.assertEqual((found["repo"], found["shown"], found["parts"]), (MINE, 6, 4))
         self.assertEqual(
@@ -335,14 +342,14 @@ class SummaryTest(unittest.TestCase):
             json.dumps({**odd, "question_id": "component:python:alpha", "repo": MINE}),
             json.dumps({**odd, "outcome": ["answered"]}),
             json.dumps({**odd, "date": 20261117}),
-            json.dumps({**odd, "outcome": "answered", "coaching": {"right": True, "missed": -1, "wrong": 1.5}}),
-            json.dumps({**odd, "outcome": "answered", "coaching": {"right": float("inf"), "missed": 0, "wrong": 0}}),
+            json.dumps({**odd, "outcome": "answered", "coaching": {"named": True, "missed": -1}}),
+            json.dumps({**odd, "outcome": "answered", "coaching": {"named": float("inf"), "missed": 1.5}}),
         )
         found = learning.summary(Path(MINE), LESSONS)
         self.assertEqual(found["passed_over"], 3, "too deep, an outcome that is a list, a date that is a number")
         self.assertEqual(found["shown"], 3)
         self.assertEqual(found["weeks"][0] | {"week": None}, {
-            "week": None, "shown": 3, "answered": 2, "skipped": 1, "coached": 0, "right": 0, "missed": 0, "wrong": 0,
+            "week": None, "shown": 3, "answered": 2, "skipped": 1, "coached": 0, "named": 0, "missed": 0,
         })
         self.assertNotIn("alpha", [p["name"] for p in found["never_asked"]])
         self.assertEqual(found["all_repos"]["repos"], 2)

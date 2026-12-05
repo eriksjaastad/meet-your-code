@@ -1878,6 +1878,8 @@ test("an open lesson tab shows the next lesson in place and marks it until viewe
   const open = (from, to) => execFileSync("uv", ["run", "-q", "meet-your-code", "lessons", "open", dir, from, to], { env, timeout: 90_000 }).toString();
   const source = (n) => `def main():\n    return ${n}\n\nif __name__ == "__main__":\n    main()\n`;
   git("init", "-q");
+  // Each lesson here changes a value only, which teaches at the `everything` threshold (#9355).
+  writeFileSync(join(dir, ".git", "meet-your-code-lessons.threshold"), "everything\n");
   writeFileSync(join(dir, "a.py"), source(1));
   const first = commit("first");
   writeFileSync(join(dir, "a.py"), source(2));

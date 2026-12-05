@@ -1,7 +1,7 @@
 """What has been taught (#9349): so a new lesson teaches only what is new.
 
 One line per lesson shown that taught something: when, which repository, the lesson's two commits (`to` is the
-commit its parts were taught at: for saved edits, the saved-edits commit), the ids of the parts it taught, as
+commit its parts were taught at), the ids of the parts it taught, as
 the lessons name them ("component:python:alpha", "shared:javascript:h.js"), and per part a hash of what it was
 made of (its files and function ids), so a name that now means other code is not taken as taught. Never code or text. It lives beside
 the learning log, in `learning.home()`, as `taught.jsonl`, so it outlasts the server. Lines are dated and in the
@@ -10,8 +10,8 @@ order the lessons were shown, for the end-of-day review (#9351) and "from where 
 A part a lesson changed counts as taught when it was last taught made of the same files and functions, at a commit
 from which none of those files changed by the lesson's end; then the page marks it taught instead of teaching it
 again. A part that gained, lost or swapped a file or function (a command pointed at another function, a name
-another component took over) is taught again, and so is one taught at a commit git no longer has (a saved-edits
-commit gc removed).
+another component took over) is taught again, and so is one taught at a commit git no longer has (one a rebase
+dropped and gc removed).
 """
 
 import fcntl

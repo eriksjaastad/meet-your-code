@@ -75,15 +75,6 @@ class ChangedSinceTaughtTest(TaughtCase):
         taught.record(self.snap, self.payload, self.start, self.end)
         self.assertEqual(self.marked(self.snap, self.payload, self.start, self.end), dict.fromkeys(ALL))
 
-    def test_saved_edits_taught_then_committed_are_not_taught_again(self):
-        (self.root / "beta.py").write_text("from helpers import shared\n\ndef main():\n    return shared() + 50\n")  # another size than before: #9354
-        saved, snap = changes.saved_commit(self.root), changes.snapshot(self.root)
-        payload = overview.build(self.root)
-        self.assertEqual(taught.record(snap, payload, self.end, saved), {"taught": ["component:python:beta"]})
-        merged = commit(self.root, "feat: Five")
-        snap, payload = changes.snapshot(self.root), overview.build(self.root)
-        self.assertEqual(self.marked(snap, payload, self.end, merged), {"component:python:beta": saved})
-
     def test_a_commit_git_no_longer_has_or_another_repository_counts_as_not_taught(self):
         second, snap, payload = self.change("beta.py", "from helpers import shared\n\ndef main():\n    return shared() + 7\n", "feat: Seven")
         shapes = {taught.part_id(p): taught.shape(p) for p in changes.parts(payload)}

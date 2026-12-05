@@ -141,7 +141,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return teacher.check_teach_back(self.server.teach_packet, question_id, answer, connection=Mock())
 
         try:
-            result = learning.record(self.server.teach_packet, Path(snap["root"]).resolve(), snap.get("head"), data, coach)
+            drawn = changes.drawn_head(snap, data.get("to"))  # a saved-edits lesson's end is its own (#9348)
+            result = learning.record(self.server.teach_packet, Path(snap["root"]).resolve(), drawn, data, coach)
         except learning.AlreadyAsked as exc:
             return self._write_json(409, {"error": str(exc), "asked": exc.asked})
         except learning.Stale as exc:

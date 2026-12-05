@@ -7,6 +7,7 @@ a burst itself: watchfiles groups only changes that arrive within its step, and 
 in chunks about a second apart, so one burst of saves came through as two.
 """
 
+import sys
 import time
 from pathlib import Path
 
@@ -30,7 +31,9 @@ def code_changes(root, paths):
             relative = Path(path).relative_to(root)
         except ValueError:  # governance: allow-silent SF002: a path outside the folder is not its code
             continue
-        if changes._readable(root, relative):
+        # A folder holding its own .git is another repository (a submodule, say), whose code this one does not chart.
+        nested = any((root / folder / ".git").exists() for folder in relative.parents if folder != Path("."))
+        if changes._readable(root, relative) and not nested:
             code.append(str(relative))
     if not code:
         return []
@@ -52,7 +55,12 @@ def run(root, teach, stop_event=None):
     )
     for batch in batches:
         now = time.monotonic()
-        if batch and code_changes(root, [path for _, path in batch]):
+        try:
+            code = batch and code_changes(root, [path for _, path in batch])
+        except PlanError as exc:  # said in the watcher's log; the watch goes on for the next save
+            print(f"meet-your-code: could not tell whether these saves are code: {exc}", file=sys.stderr, flush=True)
+            code = []
+        if code:
             first, last = first or now, now
         if first and (now - last >= QUIET_MS / 1000 or now - first >= MOST_MS / 1000):
             first = last = None

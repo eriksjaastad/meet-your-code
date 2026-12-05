@@ -276,9 +276,6 @@ def check_and_open(root, start, end):
         print(f"meet-your-code: could not tell whether this change is worth teaching ({exc}); opening it", flush=True)
         return _open_or_hold(root, start, end)
     if worth.teaches(verdict, level):
-        if _superseded(root, end):
-            print(f"meet-your-code: a newer lesson is already open; {end[:12]} is inside it", flush=True)
-            return 0
         return _open_or_hold(root, start, end)
     noted = worth.note_quiet(root, start, end, verdict, level)
     why = "; ".join(why for _, why in verdict["reasons"][:3]) or "no files changed"
@@ -287,7 +284,11 @@ def check_and_open(root, start, end):
 
 
 def _open_or_hold(root, start, end):
-    """Open the lesson, or hold it while a snooze runs (#9351) for the one session at the snooze's end."""
+    """Open the lesson, or hold it while a snooze runs (#9351) for the one session at the snooze's end; neither when
+    a newer lesson or a scheduled session already covers it."""
+    if _superseded(root, end):
+        print(f"meet-your-code: a newer lesson is already open; {end[:12]} is inside it", flush=True)
+        return 0
     try:
         held = schedule.hold(root, start, end)
     except (OSError, ValueError) as exc:  # a lesson opened during a snooze is better than one lost
@@ -300,14 +301,17 @@ def _open_or_hold(root, start, end):
 
 
 def _superseded(root, end):
-    """Whether the newest lesson recorded for this checkout already reaches past `end`: two quick commits are judged
-    in the background, and the earlier one finishing last must not replace the later one's lesson."""
-    git_dir = _git(root, "rev-parse", "--absolute-git-dir")
+    """Whether the newest lesson recorded for this checkout already covers `end`: two quick commits are judged in the
+    background, and the earlier one finishing last must not replace the later one's lesson; nor may a commit's lesson
+    replace a scheduled session (#9351) that reaches it, which covers more."""
     try:
-        _, latest, *_ = latest_file(git_dir).read_text().split()
+        git_dir = _git(root, "rev-parse", "--absolute-git-dir")
+        _, latest, *review = latest_file(git_dir).read_text().split()
     except (OSError, ValueError, TypeError):  # governance: allow-silent SF002: no readable record means no newer lesson
         return False
-    return latest != end and _git(root, "merge-base", "--is-ancestor", end, latest) is not None
+    if latest == end:
+        return bool(review)
+    return _git(root, "merge-base", "--is-ancestor", end, latest) is not None
 
 
 def lesson_url(port, start, end, review=None):

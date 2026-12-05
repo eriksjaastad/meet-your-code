@@ -153,6 +153,7 @@ class ReviewTest(ScheduleCase):
         self.assertEqual(agent["StartCalendarInterval"], [{"Hour": 7, "Minute": 5}, {"Weekday": 0, "Hour": 17, "Minute": 0}])
         self.assertEqual(agent["ProgramArguments"][-3:], ["lessons", "tick", str(self.repo)])
         self.assertTrue(agent["RunAtLoad"])
+        self.assertEqual(agent["StartInterval"], 1800, "a failed or waiting run is tried again without a login")
         self.assertEqual(agent["EnvironmentVariables"]["MEET_YOUR_CODE_HOME"], str(self.home))
         self.assertIn("bootstrap", [call[0] for call in self.launchctl])
         schedule.set_review(self.repo, "daily")
@@ -160,6 +161,14 @@ class ReviewTest(ScheduleCase):
         schedule.set_review(self.repo, "weekly")
         self.assertFalse(self.loaded())
         self.assertEqual(self.launchctl[-1][0], "bootout")
+
+    def test_set_from_a_worktree_the_agent_runs_in_the_main_checkout(self):
+        side = self.repo.parent / f"{self.repo.name}-side"
+        git(self.repo, "worktree", "add", "-q", str(side))
+        self.addCleanup(git, self.repo, "worktree", "remove", "--force", str(side))
+        schedule.set_review(side, "daily", time="18:00", at=at(4, 9))
+        self.assertEqual(self.plist()["ProgramArguments"][-1], str(self.repo))
+        self.assertEqual(schedule.settings(self.repo)["daily"], "18:00", "one schedule per repository")
 
     def test_bad_times_and_days_are_refused(self):
         for which, day, when in (("daily", None, "25:00"), ("daily", None, "6pm"), ("weekly", "fr", "17:00"),
@@ -238,6 +247,51 @@ class SnoozeTest(ScheduleCase):
             schedule.set_snooze(self.repo, None, opener=self.opener)
         self.assertEqual(self.opened, [(self.first, second, "snooze")])
         self.assertFalse(self.loaded(), "nothing left scheduled, so the agent is gone")
+
+    def test_hooks_finishing_out_of_order_still_give_one_session_from_where_the_snooze_began(self):
+        schedule.set_snooze(self.repo, timedelta(hours=1), at=at(4, 13))
+        c2, c3, c4 = self.commit("two"), self.commit("three"), self.commit("four")
+        state = schedule.settings(self.repo)
+        state["snooze"]["held"] = [[c3, c4], [self.first, c2], [c2, c3]]  # the background hooks' finishing order
+        schedule._write(schedule._git_dir(self.repo), state)
+        self.tick(at(4, 14))
+        self.assertEqual(self.opened, [(self.first, c4, "snooze")])
+
+    def test_a_lesson_held_on_another_branch_is_named_not_lost_silently(self):
+        schedule.set_snooze(self.repo, timedelta(hours=1), at=at(4, 13))
+        git(self.repo, "checkout", "-q", "-b", "side")
+        side = self.commit("side")
+        git(self.repo, "checkout", "-q", "main")
+        main_two = self.commit("two")
+        state = schedule.settings(self.repo)
+        state["snooze"]["held"] = [[self.first, side], [self.first, main_two]]
+        schedule._write(schedule._git_dir(self.repo), state)
+        said = self.tick(at(4, 14))
+        self.assertIn("1 held lesson(s) are on commits not in", said)
+        self.assertEqual(self.opened, [(self.first, main_two, "snooze")])
+
+    def test_uncommitted_code_edits_make_the_session_wait_and_it_opens_once_they_are_committed(self):
+        schedule.set_review(self.repo, "daily", time="18:00", at=at(4, 9))
+        self.commit("two")
+        (self.repo / "new.py").write_text("def b():\n    return 2\n")  # a new file, not yet added
+        (self.repo / "notes.md").write_text("docs do not count\n")
+        said = self.tick(at(4, 18))
+        self.assertIn("uncommitted edits to new.py", said)
+        self.assertEqual(self.opened, [])
+        self.assertEqual(schedule.settings(self.repo)["last"]["at"], at(4, 9).isoformat(timespec="seconds"))
+        git(self.repo, "add", "new.py")
+        git(self.repo, *COMMIT, "-m", "three")
+        self.tick(at(4, 18, 30))  # the half-hourly run
+        self.assertEqual(self.opened, [(self.first, git(self.repo, "rev-parse", "HEAD"), "daily")])
+
+    def test_a_commit_lesson_never_replaces_a_scheduled_session_reaching_the_same_commit(self):
+        second = self.commit("two")
+        (self.repo / ".git" / "meet-your-code-lessons.latest").write_text(f"{self.first} {second} daily\n")
+        self.assertIn("already open", self.hook(self.first, second))
+        self.assertEqual(self.opened, [])
+        third = self.commit("three")
+        self.hook(second, third)
+        self.assertEqual(self.opened, [(second, third, None)], "a newer commit still opens")
 
     def test_bad_lengths_are_refused(self):
         for text in ("", "5", "h", "5x", "1h30", "-1h"):

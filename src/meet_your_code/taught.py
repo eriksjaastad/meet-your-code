@@ -77,10 +77,11 @@ def _changed_since(root, commit, end):
 
 
 def _last(root, skip=None):
-    """Each part id's latest record line in repository `root`, leaving out the lesson `skip` (from, to)."""
+    """Each part id's latest record line in repository `root`, leaving out the lesson `skip` (from, to, review): a
+    scheduled session (#9351) on a commit lesson's range is a lesson of its own, which that one taught before."""
     last = {}
     for entry in lines(root):
-        if (entry["from"], entry["to"]) != skip:
+        if (entry["from"], entry["to"], entry.get("review")) != skip:
             for pid in entry["parts"]:
                 last[pid] = entry
     return last
@@ -106,11 +107,11 @@ def _status(snap, payload, ids, end, skip=None):
     return found
 
 
-def mark(snap, payload, found, start, end):
+def mark(snap, payload, found, start, end, review=None):
     """Give each of `found`'s parts (a changes.changes answer for start..end) "taught": {"at", "date"} when it was
     last taught at a commit from which none of its files changed by `end`, else None. The lesson's own record is left
     out, so the same lesson reads the same each time it is shown."""
-    status = _status(snap, payload, [part_id(p) for p in found["parts"]], end, skip=(start, end))
+    status = _status(snap, payload, [part_id(p) for p in found["parts"]], end, skip=(start, end, review))
     for part in found["parts"]:
         part["taught"] = status[part_id(part)]
     return found
@@ -140,7 +141,7 @@ def progress(snap, payload):
     return {"at": end, "parts": dict.fromkeys(ids) if end is None else _status(snap, payload, ids, end)}
 
 
-def record(snap, payload, start, end):
+def record(snap, payload, start, end, review=None):
     """Note the parts the lesson start..end teaches as new, as the page shows it; returns {"taught": [ids]}.
     Nothing is noted when the overview does not show the lesson's parts (a page from another commit), and a lesson
     already noted is not noted twice."""
@@ -154,10 +155,10 @@ def record(snap, payload, start, end):
         fd = os.open(file, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            earlier = next((e for e in lines(root) if (e["from"], e["to"]) == (start, end)), None)
+            earlier = next((e for e in lines(root) if (e["from"], e["to"], e.get("review")) == (start, end, review)), None)
             if earlier is not None:
                 return {"taught": earlier["parts"]}
-            new = [part_id(p) for p in mark(snap, payload, found, start, end)["parts"] if p["taught"] is None]
+            new = [part_id(p) for p in mark(snap, payload, found, start, end, review)["parts"] if p["taught"] is None]
             shapes = {part_id(p): shape(p) for p in changes.parts(payload) if part_id(p) in new}
             if new:
                 entry = {
@@ -167,6 +168,7 @@ def record(snap, payload, start, end):
                     "to": end,
                     "parts": new,
                     "shapes": shapes,
+                    **({"review": review} if review else {}),
                 }
                 learning._append(fd, file, entry)
         finally:

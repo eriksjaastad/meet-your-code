@@ -133,6 +133,16 @@ def _head(root):
     return found
 
 
+def _root(cwd):
+    """The repository's main checkout, where scheduled sessions open: it outlives the worktrees beside it, so the agent
+    still finds it after a feature worktree is removed."""
+    said = lessons._git(cwd, "worktree", "list", "--porcelain")
+    first = (said or "").partition("\n")[0]
+    if not first.startswith("worktree "):
+        raise ValueError("scheduled lessons are set inside a git repository")
+    return first.removeprefix("worktree ")
+
+
 def set_review(cwd, which, day=None, time=None, at=None):
     """Turn the daily or weekly review on at `time` ("HH:MM"; weekly also `day`), or off with time None. The first
     review covers what changed since it was turned on, so turning it on never opens one at once."""
@@ -144,7 +154,7 @@ def set_review(cwd, which, day=None, time=None, at=None):
         if which == "weekly":
             time = f"{_day(day or '')} {time}"
     git_dir = _git_dir(cwd)
-    root = lessons._git(cwd, "rev-parse", "--show-toplevel")
+    root = _root(cwd)
     with _locked(git_dir):
         state = _read(git_dir)
         was_on = state["daily"] or state["weekly"]
@@ -161,7 +171,7 @@ def set_snooze(cwd, length, at=None, opener=None):
     """Hold every lesson for `length` (a timedelta), then open one session on them. None ends a snooze now: what it
     held opens at once, by the same run launchd starts at the time, and the agent is then written without it."""
     git_dir = _git_dir(cwd)
-    root = lessons._git(cwd, "rev-parse", "--show-toplevel")
+    root = _root(cwd)
     when = at or now()
     with _locked(git_dir):
         state = _read(git_dir)
@@ -174,8 +184,10 @@ def set_snooze(cwd, length, at=None, opener=None):
             # On the minute launchd's calendar fires at, never before, so the run at that minute finds it ended.
             until = (when + length).replace(second=0, microsecond=0)
             until += timedelta(minutes=1) if until < when + length else timedelta()
-            held = (state["snooze"] or {}).get("held", [])
-            state["snooze"] = {"until": until.isoformat(timespec="seconds"), "held": held}
+            earlier = state["snooze"] or {}
+            # Where the session starts: HEAD now, whatever order the hooks of the commits after it finish in.
+            start = earlier.get("start") or _head(root)
+            state["snooze"] = {"until": until.isoformat(timespec="seconds"), "start": start, "held": earlier.get("held", [])}
             state["root"] = root or state["root"]
             _apply(git_dir, state)
             return state
@@ -265,6 +277,7 @@ def _agent(git_dir, state):
             "ProgramArguments": [*lessons.command(), "lessons", "tick", state["root"]],
             "StartCalendarInterval": _times(state),
             "RunAtLoad": True,  # catches up at login on a time missed while the Mac was off
+            "StartInterval": 1800,  # and tries again every half hour after a run that failed or had to wait
             "EnvironmentVariables": path,
             "StandardOutPath": log,
             "StandardErrorPath": log,
@@ -315,10 +328,21 @@ def due(state, when):
     return None
 
 
+def _uncommitted_code(root):
+    """The code files with uncommitted edits (or new and not yet added): a lesson drawn now could not show what the
+    commits changed (changes.py says "uncommitted"), so a scheduled session waits for them to be committed."""
+    said = lessons._git(root, "status", "--porcelain", "-z")
+    if said is None:
+        raise OSError(f"git status failed in {root}")
+    paths = [entry[3:] for entry in said.split("\0") if len(entry) > 3]
+    return [path for path in paths if worth.kind(path) in ("python", "javascript", "page", "manifest")]
+
+
 def tick(root, when=None, opener=None):
-    """What launchd runs at each time (and at login): end a snooze that is over and open what it held, and open the
-    review that is due, in one session; open nothing when nothing changed. Saved only once the session opened, under
-    the lock, so a second run at the same time finds nothing left to do and a failed open is tried at the next."""
+    """What launchd runs at each time, at login and every half hour: end a snooze that is over and open what it held,
+    and open the review that is due, in one session; open nothing when nothing changed. Saved only once the session
+    opened, under the lock, so a second run finds nothing left to do, and a failed or waiting one is tried again at
+    the next run. With uncommitted code edits it waits, since the lesson could not show the commits' parts then."""
     when = when or now()
     git_dir = _git_dir(root)
     with _locked(git_dir):
@@ -329,22 +353,37 @@ def tick(root, when=None, opener=None):
             return 0
         review = due(state, when)
         held = (snooze or {}).get("held", [])
+        if not review and not held:
+            if snooze:
+                print("meet-your-code: the snooze ended with no lesson held; nothing opens", flush=True)
+                state["snooze"] = None
+                _write(git_dir, state)
+            return 0
         head = _head(root)
         if review:
             start = state["last"]["commit"]
             if lessons._git(root, "cat-file", "-e", f"{start}^{{commit}}") is None:
                 # The last review's commit is gone (rewritten history): start from the newest one before it.
                 start = lessons._git(root, "rev-list", "-1", f"--before={state['last']['at']}", "HEAD") or start
-        elif held:
-            start, review = held[0][0], "snooze"
         else:
-            start = head
+            review = "snooze"
+            start = snooze.get("start") or held[0][0]
+        # A lesson held on a branch or worktree whose commits HEAD here does not hold cannot be in this session.
+        apart = [end for _, end in held if lessons._git(root, "merge-base", "--is-ancestor", end, head) is None]
+        if apart:
+            print(f"meet-your-code: {len(apart)} held lesson(s) are on commits not in {root}'s current branch "
+                  f"({', '.join(end[:12] for end in apart)}); they are not in this session", flush=True)
         if start != head:
+            waiting = _uncommitted_code(root)
+            if waiting:
+                print(f"meet-your-code: uncommitted edits to {', '.join(waiting[:3])}; the {review} lesson opens at the "
+                      "next run after they are committed", flush=True)
+                return 0
             code = (opener or lessons.open_lesson)(root, start, head, review=review)
             if code != 0:
                 return code
-        elif review or snooze:
-            print("meet-your-code: nothing changed since the last review; no lesson", flush=True)
+        else:
+            print(f"meet-your-code: nothing changed since {start[:12]}; no {review} lesson", flush=True)
         if review in REVIEWS:
             state["last"] = {"at": when.isoformat(timespec="seconds"), "commit": head}
         state["snooze"] = None

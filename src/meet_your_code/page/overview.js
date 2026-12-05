@@ -1966,7 +1966,7 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
 export function noteTaught(root, changes, redraw, post = postTaught, doc = globalThis.document) {
   const note = async () => {
     if (root.isConnected === false) return;
-    const reply = await post({ from: changes.from, to: changes.to });
+    const reply = await post({ from: changes.from, to: changes.to, ...(changes.review ? { review: changes.review } : {}) });
     if (reply?.error) {
       changes.recorded = reply;
       redraw();

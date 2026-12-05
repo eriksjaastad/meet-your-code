@@ -187,15 +187,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._write_json(500, {"error": snap["error"]})
         query = parse_qs(self.requestline.split()[1].partition("?")[2])
         start, end, review = (query.get(name, [""])[-1] for name in ("from", "to", "review"))
+        review = review if review in lessons.REVIEWS else None
         try:
             found = changes.changes(snap, self.server.overview, start, end)
             if found["drawn"] == "match":  # which of its parts were taught before and have not changed since (#9349)
-                taught.mark(snap, self.server.overview, found, start, end)
+                taught.mark(snap, self.server.overview, found, start, end, review)
         except PlanError as exc:
             return self._write_json(400, {"error": str(exc)})
         except OSError as exc:
             return self._write_json(500, {"error": f"could not read what was taught before: {exc}"})
-        if review in lessons.REVIEWS:  # a scheduled session also counts the small changes no lesson opened for (#9351)
+        if review:  # a scheduled session also counts the small changes no lesson opened for (#9351)
             try:
                 found.update({"review": review, "quiet": schedule.quiet_counts(snap["root"], start, end)})
             except OSError as exc:
@@ -222,7 +223,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "part" in data:
                 result = taught.note(snap, self.server.overview, data["part"], data.get("at"))
             else:
-                result = taught.record(snap, self.server.overview, data.get("from"), data.get("to"))
+                review = data.get("review")
+                if review is not None and review not in lessons.REVIEWS:
+                    return self._write_json(400, {"error": f"not a scheduled session: {review!r}"})
+                result = taught.record(snap, self.server.overview, data.get("from"), data.get("to"), review)
         except learning.Stale as exc:
             return self._write_json(409, {"error": str(exc)})
         except PlanError as exc:

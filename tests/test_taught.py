@@ -182,6 +182,19 @@ class TaughtServerTest(TaughtCase):
         self.assertEqual({p["name"]: p["taught"] and p["taught"]["at"] for p in found["parts"]},
                          {"alpha": self.end, "beta": None, "helpers.py": self.end, "go": self.end, "h.js": self.end})
 
+    def test_a_review_on_a_commit_lessons_range_marks_what_that_lesson_taught(self):
+        # #9351: one commit between reviews gives the review the commit lesson's own range; it is a lesson of its own.
+        server = self.serve(self.snap, self.payload)
+        self.assertEqual(self.ask(server, "POST", "/taught", {"from": self.start, "to": self.end})[1], {"taught": ALL})
+        status, found = self.ask(server, "GET", f"/changes.json?from={self.start}&to={self.end}&review=daily")
+        self.assertEqual(status, 200)
+        self.assertTrue(all(p["taught"] for p in found["parts"]), found["parts"])
+        status, found = self.ask(server, "GET", f"/changes.json?from={self.start}&to={self.end}")
+        self.assertFalse(any(p["taught"] for p in found["parts"]), "the commit lesson itself still reads the same on reload")
+        said = self.ask(server, "POST", "/taught", {"from": self.start, "to": self.end, "review": "daily"})
+        self.assertEqual(said, (200, {"taught": []}), "nothing new to note")
+        self.assertEqual(self.ask(server, "POST", "/taught", {"from": self.start, "to": self.end, "review": "<b>"})[0], 400)
+
     def test_a_part_noted_on_one_server_is_taught_on_the_next_and_outside_git_there_is_no_record(self):
         server = self.serve(self.snap, self.payload)
         self.assertEqual(self.ask(server, "POST", "/taught", {"part": "shared:python:helpers.py", "at": self.end}), (200, {"taught": ["shared:python:helpers.py"]}))

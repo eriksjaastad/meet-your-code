@@ -11,6 +11,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlparse
 
 from meet_your_code import lessons
 from meet_your_code.cli import main
@@ -465,6 +466,34 @@ class CommitTriggerTest(unittest.TestCase):
         git(self.repo, *COMMIT, "-am", "feat: b")
         time.sleep(1)  # the hook ran (git waits for it); a lesson would have started its log by now
         self.assertFalse(self.log.exists())
+
+    def test_an_amend_teaches_only_the_amendment(self):
+        self.assertEqual(self.cli("on", "--trigger", "commit")[0], 0)
+        start, end, log = self.commit("app.py", "def a():\n    return 1\n\n\ndef b():\n    return a()\n", "feat: b")
+        self.assertIn("http://", log)
+        self.log.unlink()  # governance: allow-delete DS001: a temp repository's hook log, so the amend's line is its own
+        (self.repo / "app.py").write_text("def a():\n    return 1\n\n\ndef b():\n    # calls a\n    return a()\n")
+        git(self.repo, "add", "app.py")
+        git(self.repo, *COMMIT, "--amend", "--no-edit")
+        wait_for(lambda: self.log.exists() and self.log.read_text().endswith("\n"), 20)
+        self.assertIn("no lesson at threshold behaviour: comments or formatting only: app.py", self.log.read_text())
+        self.assertEqual(json.loads((self.home / "quiet.jsonl").read_text())["from"], end)
+
+    def test_a_first_commit_is_taught_from_no_files(self):
+        fresh = self.repo.parent / "fresh"
+        fresh.mkdir()
+        git(fresh, "init", "-q", "-b", "main")
+        self.repo, self.git_dir = fresh, fresh / ".git"
+        self.log = self.git_dir / "meet-your-code-lessons.log"
+        self.assertEqual(self.cli("on", "--trigger", "commit")[0], 0)
+        (fresh / "app.py").write_text("def a():\n    return 1\n")
+        git(fresh, "add", "app.py")
+        git(fresh, *COMMIT, "-m", "first")
+        wait_for(lambda: self.log.exists() and self.log.read_text().endswith("\n"), 20)
+        url = self.log.read_text()
+        self.assertIn(f"&to={head(fresh)}", url)
+        empty = git_out(fresh, "rev-parse", f"{parse_qs(urlparse(url.strip()).query)['from'][0]}^{{tree}}")
+        self.assertEqual(empty, git_out(fresh, "hash-object", "-t", "tree", "/dev/null"))
 
     def test_switching_triggers_keeps_one_hook(self):
         self.assertEqual(self.cli("on")[0], 0)

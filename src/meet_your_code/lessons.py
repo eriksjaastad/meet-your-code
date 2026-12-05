@@ -51,11 +51,18 @@ exit 0
 #!/bin/sh
 {marker}
 # After a commit, open its lesson in the background so the commit is not slowed. A rebase replays commits
-# already made, so it opens none; nor does a first commit, which has nothing before it.
+# already made, so it opens none. An amend is taught from the commit it replaced, so only the amendment is new;
+# a first commit from a commit of no files, made the same way each time.
 git_dir=$(git rev-parse --git-dir) || exit 0
 if [ -d "$git_dir/rebase-merge" ] || [ -d "$git_dir/rebase-apply" ]; then exit 0; fi
-from=$(git rev-parse -q --verify HEAD^) || exit 0
 to=$(git rev-parse -q --verify HEAD) || exit 0
+case "$(git reflog -1 --format=%gs HEAD 2>/dev/null)" in
+  "commit (amend)"*) from=$(git rev-parse -q --verify 'HEAD@{{1}}') || exit 0 ;;
+  *) from=$(git rev-parse -q --verify 'HEAD^') || from=$(GIT_AUTHOR_NAME="Meet Your Code" GIT_AUTHOR_EMAIL=lessons@meet-your-code.invalid \\
+       GIT_COMMITTER_NAME="Meet Your Code" GIT_COMMITTER_EMAIL=lessons@meet-your-code.invalid \\
+       GIT_AUTHOR_DATE="@0 +0000" GIT_COMMITTER_DATE="@0 +0000" \\
+       git commit-tree --no-gpg-sign "$(git hash-object -t tree -w /dev/null)" -m "Nothing yet") || exit 0 ;;
+esac
 {command} lessons open "$(git rev-parse --show-toplevel)" "$from" "$to" >"$git_dir/meet-your-code-lessons.log" 2>&1 </dev/null &
 exit 0
 """,

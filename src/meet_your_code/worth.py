@@ -3,10 +3,11 @@
 `classify(root, start, end)` reads every file that changed between two commits, at both commits, and gives each
 thing it finds a weight:
 
-- "big": a new part (a new code file or page, a new command), a new route, or code that newly reads a secret
-  (the environment), takes user input, or brings in a login or payments package;
-- "behaviour": a new function, a changed call into another file or package, a new outside package or web
-  address, a new call out (network, a program, a model), a new failure path (raise/throw, except/catch);
+- "big": a new part (a new code file or page, a new command), a new route, code that newly reads a secret (the
+  environment) or user input, a new login or payments import, or a changed function that handles any of those;
+- "behaviour": a new function (nested ones and methods too), a changed call into another part of the project (the
+  import it reaches, not its spelling), a new outside package or a new web address a call is made with, a new call
+  out (network, a program, a model), a new failure path (raise/throw, except/catch) in a function;
 - "code": any other change to code the chart draws: a changed value, wording, a comment, formatting, a rename,
   a removed function or file.
 
@@ -35,22 +36,27 @@ THRESHOLDS = ("big", "behaviour", "everything")
 DEFAULT = "behaviour"
 _TEACHES = {"big": {"big"}, "behaviour": {"big", "behaviour"}, "everything": {"big", "behaviour", "code"}}
 QUIET = "quiet.jsonl"
+MODULE = "<module>"  # the owner of code outside any function
 
 _DOCS = {".md", ".markdown", ".txt", ".rst", ".adoc"}
 _STYLES = {".css", ".scss", ".sass", ".less"}
 _PAGES = {".html", ".htm"}
 _LOCKS = {"uv.lock", "poetry.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Pipfile.lock"}
 _TEST_DIRS = {"tests", "test", "__tests__", "spec"}
-_ROUTE_VERBS = {"route", "get", "post", "put", "patch", "delete", "all", "api_route", "websocket"}
-# A new import of one of these is login or payments code, which a lesson always shows.
+_ROUTE_VERBS = {"route", "get", "post", "put", "patch", "delete", "all", "api_route", "websocket", "add_url_rule"}
+# An import of one of these is login or payments code: a new one, or a change to a function using it, is big.
 _SENSITIVE = (
     "stripe", "paypal", "braintree", "square", "jwt", "jose", "jsonwebtoken", "passlib", "bcrypt", "argon2",
     "authlib", "oauthlib", "flask_login", "flask_jwt_extended", "django.contrib.auth", "passport", "next-auth",
     "@auth", "@clerk", "firebase/auth", "@supabase/auth", "lucia", "express-session", "itsdangerous",
 )
-# Marks the chart proves on a function (marks.py): reading the environment or input() weighs big, reaching out behaviour.
-_MARK_WEIGHT = {"env": ("big", "reads a secret or setting from the environment"), "input": ("big", "takes user input"),
-                "calls out": ("behaviour", "calls out (network or another program)"), "model": ("behaviour", "calls an AI model")}
+_GUARD = re.compile(r"login|auth|permission|admin", re.IGNORECASE)  # a decorator or middleware name that guards a route
+# Reads of user input and of the environment, by the dotted name the code writes.
+_INPUT = re.compile(r"^(request\.(json|form|args|files|values|get_json|cookies|headers|data|body|POST|GET|query_params)"
+                    r"|req\.(body|query|params|cookies|headers|files))\b")
+_ENV = re.compile(r"^(os\.environ|os\.getenv|environ|getenv|process\.env)\b")
+# Marks the chart proves on a function (marks.py): reaching out weighs behaviour.
+_MARK_WEIGHT = {"calls out": "calls out (network or another program)", "model": "calls an AI model"}
 _NODE_BUILTINS = {
     "assert", "buffer", "child_process", "crypto", "dns", "events", "fs", "http", "https", "net", "os", "path",
     "process", "querystring", "readline", "stream", "timers", "url", "util", "worker_threads", "zlib",
@@ -64,12 +70,12 @@ def kind(path):
     """What a changed path is: "python", "javascript", "test", "manifest", "page", "docs", "style", "lock" or "other"."""
     path = PurePosixPath(path)
     folders = path.parts[:-1]
+    if any(part in _TEST_DIRS for part in folders):  # a test fixture's manifest is a test too
+        return "test"
     if path.name in _LOCKS:
         return "lock"
     if path.name in ("pyproject.toml", "package.json") or path.name.startswith("requirements") and path.suffix == ".txt":
         return "manifest"
-    if any(part in _TEST_DIRS for part in folders):
-        return "test"
     if path.suffix == ".py":
         if built._is_test_file(path):
             return "test"
@@ -106,13 +112,34 @@ def _diff(root, start, end):
 # ----- what one file holds, as the parser reads it
 
 
+def _empty():
+    """The facts of a file that is not there. defs: {qualified name: (shape with strings, shape without)};
+    calls: {(owner, resolved callee)}; names: {bound name: (module, name in it)}; access: {(owner, kind, what)};
+    sensitive: owners that handle login, secrets or user input; fails: Counter per owner."""
+    return {"exact": "", "shape": "", "defs": {}, "calls": set(), "imports": set(), "names": {}, "routes": set(),
+            "fails": Counter(), "hosts": set(), "marks": Counter(), "access": set(), "sensitive": set()}
+
+
+def _resolve(names, callee):
+    """`module:name.rest` for a callee whose first name an import binds, else the callee as written."""
+    head, _, rest = callee.partition(".")
+    if head not in names:
+        return callee
+    module, original = names[head]
+    return f"{module}:{original}" + (f".{rest}" if original and rest else rest if rest else "")
+
+
 def _dotted(node):
-    """`a.b.c` for a call's callee, or None for anything that is not a plain name chain."""
+    """`a.b.c` for a call's callee or an attribute read, or None for anything that is not a plain name chain."""
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
         base = _dotted(node.value)
         return base and f"{base}.{node.attr}"
+    if isinstance(node, ast.Call):
+        return _dotted(node.func)
+    if isinstance(node, ast.Subscript):
+        return _dotted(node.value)
     return None
 
 
@@ -138,8 +165,107 @@ class _Shape(ast.NodeTransformer):
         return ast.Constant("") if self.blank and isinstance(node.value, str) else node
 
 
-def _dump(tree, blank):
-    return ast.dump(_Shape(blank).visit(ast.parse(ast.unparse(tree))))
+def _dump(tree, blank, name=None):
+    """A tree's shape as text, on a copy; `name` replaces the name of the definition the tree holds."""
+    copy = ast.parse(ast.unparse(tree))
+    if name is not None:
+        copy.body[0].name = name
+    return ast.dump(_Shape(blank).visit(copy))
+
+
+def _strings(node):
+    """The plain strings in an expression (an f-string's text parts too)."""
+    return [n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+
+
+def _py_route(call, file_name):
+    """"VERB /path" for a route registration (@app.get("/x"), @app.route("/x", methods=[...]),
+    app.add_url_rule("/x", ...), path("x/", view) in urls.py), else None."""
+    callee = _dotted(call.func) or ""
+    verb = callee.rsplit(".", 1)[-1]
+    first = call.args[0] if call.args else None
+    path = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+    if path is None:
+        return None
+    if verb in ("path", "re_path") and PurePosixPath(file_name).name == "urls.py":
+        return f"PATH /{path.lstrip('^/')}"
+    if verb not in _ROUTE_VERBS or "." not in callee or not path.startswith("/"):
+        return None
+    methods = next((kw.value for kw in call.keywords if kw.arg == "methods"), None)
+    listed = sorted(_strings(methods)) if methods is not None else []
+    shown = ",".join(m.upper() for m in listed) or verb.upper().replace("ADD_URL_RULE", "ROUTE")
+    return f"{shown} {path}"
+
+
+class _PythonFacts(ast.NodeVisitor):
+    def __init__(self, name, facts, sensitive_names):
+        self.name, self.facts, self.sensitive_names, self.stack = name, facts, sensitive_names, []
+
+    def owner(self):
+        return ".".join(self.stack) or MODULE
+
+    def _define(self, node):
+        qual = ".".join([*self.stack, node.name])
+        holder = ast.Module(body=[node], type_ignores=[])
+        self.facts["defs"][qual] = (_dump(holder, False, ""), _dump(holder, True, ""))
+        for deco in node.decorator_list:
+            if _GUARD.search(_dotted(deco) or ""):
+                self.facts["sensitive"].add(qual)
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _define
+
+    def visit_Subscript(self, node):
+        key = node.slice.value if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str) else None
+        if key is not None and self._read(node.value, f"[{key}]"):
+            self.visit(node.slice)
+            return
+        self.generic_visit(node)
+
+    def visit_Call(self, node):
+        callee = _dotted(node.func)
+        if callee:
+            self.facts["calls"].add((self.owner(), _resolve(self.facts["names"], callee)))
+            first = node.args[0] if node.args else None
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                self._read(node.func, f"[{first.value}]")  # os.getenv("KEY"), request.args.get("q"): the key read
+            if callee == "input" and "input" not in self.facts["names"]:  # the builtin, as marks.py proves it
+                self.facts["access"].add((self.owner(), "input", "input()"))
+                self.facts["sensitive"].add(self.owner())
+        route = _py_route(node, self.name)
+        if route:
+            self.facts["routes"].add(route)
+        for arg in [*node.args, *(kw.value for kw in node.keywords)]:  # an address the code calls with, not one in prose
+            for text in _strings(arg):
+                self.facts["hosts"].update(_URL.findall(text))
+        self.generic_visit(node)
+
+    def _fail(self, node):
+        self.facts["fails"][self.owner()] += 1
+        self.generic_visit(node)
+
+    visit_Raise = visit_ExceptHandler = _fail
+
+    def visit_Attribute(self, node):
+        if not self._read(node):
+            self.generic_visit(node)
+
+    def visit_Name(self, node):
+        self._read(node)
+
+    def _read(self, node, key=""):
+        """Note a read of user input or the environment (with the key read, when known) or a use of a login or
+        payments name; whether `node` was such a read."""
+        dotted = _dotted(node) or ""
+        what = "input" if _INPUT.match(dotted) else "env" if _ENV.match(dotted) else None
+        if what:
+            self.facts["access"].add((self.owner(), what, dotted + key))
+            self.facts["sensitive"].add(self.owner())
+        elif dotted.split(".")[0] in self.sensitive_names:
+            self.facts["sensitive"].add(self.owner())
+        return what is not None
 
 
 def _python(name, text):
@@ -148,58 +274,27 @@ def _python(name, text):
         tree = ast.parse(text)
     except (SyntaxError, ValueError):  # governance: allow-silent SF002: unreadable code is said by the caller, which teaches it
         return None
-    facts = {"exact": _dump(tree, False), "shape": _dump(tree, True), "defs": {}, "calls": set(), "imports": set(),
-             "names": {}, "routes": set(), "fails": 0, "hosts": set(), "marks": Counter()}
-
-    def walk(nodes, prefix):
-        for node in nodes:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                qual = f"{prefix}{node.name}"
-                body = ast.Module(body=[node], type_ignores=[])
-                renamed = ast.parse(ast.unparse(body))
-                renamed.body[0].name = ""
-                facts["defs"][qual] = ast.dump(_Shape(False).visit(renamed))
-                for inner in ast.walk(node):
-                    if isinstance(inner, ast.Call) and _dotted(inner.func):
-                        facts["calls"].add((qual, _dotted(inner.func)))
-                for deco in node.decorator_list:
-                    route = _py_route(deco)
-                    if route:
-                        facts["routes"].add(route)
-                if isinstance(node, ast.ClassDef):
-                    walk(node.body, f"{qual}.")
-
-    walk(tree.body, "")
+    facts = {**_empty(), "exact": _dump(tree, False), "shape": _dump(tree, True)}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             facts["imports"].update(alias.name for alias in node.names)
-            facts["names"].update({alias.asname or alias.name.split(".")[0]: alias.name for alias in node.names})
+            facts["names"].update({alias.asname or alias.name.split(".")[0]: (alias.asname and alias.name or alias.name.split(".")[0], "") for alias in node.names})
         elif isinstance(node, ast.ImportFrom):
             module = "." * node.level + (node.module or "")
             facts["imports"].add(module)
-            facts["names"].update({alias.asname or alias.name: module for alias in node.names})
-        elif isinstance(node, (ast.Raise, ast.ExceptHandler)):
-            facts["fails"] += 1
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            facts["hosts"].update(_URL.findall(node.value))
+            facts["names"].update({alias.asname or alias.name: (module, alias.name) for alias in node.names})
+    sensitive = {bound for bound, (module, original) in facts["names"].items()
+                 if _sensitive(module) or _sensitive(f"{module}.{original}")}
+    _PythonFacts(name, facts, sensitive).visit(tree)
     box = built.python_file(name, text.encode("utf-8", "replace"))
     for child in box.get("children", []):
         facts["marks"].update(child[KEY].get("badges", []))
     return facts
 
 
-def _py_route(deco):
-    """"GET /path" for a route decorator such as @app.get("/path"), else None."""
-    if not (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute) and deco.func.attr in _ROUTE_VERBS):
-        return None
-    first = deco.args[0] if deco.args else None
-    if isinstance(first, ast.Constant) and isinstance(first.value, str) and first.value.startswith("/"):
-        return f"{deco.func.attr.upper()} {first.value}"
-    return None
-
-
-def _js_leaves(node, blank):
-    """The file's tokens without comments; with `blank`, strings and JSX text are one placeholder each."""
+def _js_leaves(node, blank, skip=None):
+    """The tokens under `node` without comments; with `blank`, strings and JSX text are one placeholder each.
+    `skip` is a name token left out (a definition's own name)."""
     out, todo = [], [node]
     while todo:
         cur = todo.pop()
@@ -207,43 +302,84 @@ def _js_leaves(node, blank):
             continue
         if blank and cur.type in ("string", "template_string", "jsx_text"):
             out.append('""' if cur.type != "template_string" else "`" + "".join(
-                s.text.decode() for s in cur.named_children if s.type == "template_substitution") + "`")
+                s.text.decode("utf-8", "replace") for s in cur.named_children if s.type == "template_substitution") + "`")
             continue
         if cur.child_count == 0:
-            out.append(cur.text.decode("utf-8", "replace"))
+            word = cur.text.decode("utf-8", "replace")
+            out.append("" if word == skip and cur.type in ("identifier", "property_identifier", "type_identifier") else word)
         todo.extend(reversed(cur.children))
     return "\x00".join(out)
+
+
+_JS_DEFS = {"function_declaration", "generator_function_declaration", "class_declaration", "method_definition",
+            "abstract_class_declaration"}
+
+
+def _js_def_name(node):
+    """The name a definition node gives (a function, class or method, or a variable holding a function), else None."""
+    if node.type in _JS_DEFS:
+        return javascript._word(node.child_by_field_name("name")) or None
+    if node.type == "variable_declarator":
+        value = node.child_by_field_name("value")
+        if value is not None and value.type in javascript.FUNCTIONS | javascript.CLASSES:
+            name = node.child_by_field_name("name")
+            return javascript._word(name) if name is not None and name.type == "identifier" else None
+    return None
 
 
 def _javascript(name, text):
     """What a JavaScript or TypeScript file holds, or None when it does not parse."""
     try:
-        box, defs, _local, _exports, imports, _counts, _assigned = javascript._file(name, text.encode("utf-8"))
+        box, _defs, _local, _exports, imports, _counts, _assigned = javascript._file(name, text.encode("utf-8"))
     except PlanError:  # governance: allow-silent SF002: unreadable code is said by the caller, which teaches it
         return None
     root = javascript._tree(PurePosixPath(name).suffix, text.encode("utf-8"))
-    facts = {"exact": _js_leaves(root, False), "shape": _js_leaves(root, True), "defs": {}, "calls": set(),
-             "imports": {spec for spec, _ in imports}, "names": {n: spec for spec, b in imports for n in b},
-             "routes": set(), "fails": 0, "hosts": set(), "marks": Counter()}
+    facts = {**_empty(), "exact": _js_leaves(root, False), "shape": _js_leaves(root, True)}
+    facts["imports"] = {spec for spec, _ in imports}
+    facts["names"] = {local: (spec, exported) for spec, bindings in imports for local, exported in bindings.items()}
+    sensitive = {local for local, (spec, _) in facts["names"].items() if _sensitive(spec)}
     for child in box.get("children", []):
         facts["marks"].update(child[KEY].get("badges", []))
-    for cid, node in defs:
-        ident = cid[len(name) + 1:].split(":")[0]
-        facts["defs"][ident] = _js_leaves(node, False).replace(f"\x00{ident}\x00", "\x00\x00")
-        for inner in javascript._walk(node, True):
-            if inner.type == "call_expression":
-                callee = inner.child_by_field_name("function")
-                if callee is not None and callee.type in ("identifier", "member_expression"):
-                    facts["calls"].add((ident, callee.text.decode("utf-8", "replace")))
-    for node in javascript._walk(root, True):
-        if node.type in ("throw_statement", "catch_clause"):
-            facts["fails"] += 1
-        elif node.type == "string_fragment":
-            facts["hosts"].update(_URL.findall(node.text.decode("utf-8", "replace")))
-        elif node.type == "call_expression":
+
+    def visit(node, stack):
+        own = _js_def_name(node)
+        if own:
+            stack = [*stack, own]
+            body = node if node.type != "variable_declarator" else node.child_by_field_name("value")
+            facts["defs"][".".join(stack)] = (_js_leaves(body, False, own), _js_leaves(body, True, own))
+        owner = ".".join(stack) or MODULE
+        if node.type == "call_expression":
+            callee = node.child_by_field_name("function")
+            if callee is not None and callee.type in ("identifier", "member_expression"):
+                spelled = callee.text.decode("utf-8", "replace")
+                facts["calls"].add((owner, _resolve(facts["names"], spelled)))
+                if _GUARD.search(spelled.split(".")[0]):
+                    facts["sensitive"].add(owner)
             route = _js_route(node)
             if route:
                 facts["routes"].add(route)
+                args = node.child_by_field_name("arguments")
+                if any(a.type == "identifier" and _GUARD.search(javascript._word(a)) for a in args.named_children):
+                    facts["sensitive"].add(owner)  # a route behind a login middleware
+        if node.type in ("call_expression", "new_expression"):
+            args = node.child_by_field_name("arguments")
+            for part in javascript._walk(args, True) if args is not None else ():
+                if part.type == "string_fragment":
+                    facts["hosts"].update(_URL.findall(part.text.decode("utf-8", "replace")))
+        elif node.type in ("throw_statement", "catch_clause"):
+            facts["fails"][owner] += 1
+        elif node.type in ("member_expression", "identifier") and node.parent is not None and node.parent.type != "member_expression":
+            spelled = node.text.decode("utf-8", "replace")
+            what = "input" if _INPUT.match(spelled) else "env" if _ENV.match(spelled) else None
+            if what:
+                facts["access"].add((owner, what, spelled))
+                facts["sensitive"].add(owner)
+            elif spelled.split(".")[0] in sensitive:
+                facts["sensitive"].add(owner)
+        for child in node.named_children:
+            visit(child, stack)
+
+    visit(root, [])
     return facts
 
 
@@ -284,23 +420,42 @@ def _sensitive(spec):
     return any(spec == word or spec.startswith((f"{word}.", f"{word}/")) for word in _SENSITIVE)
 
 
-def _compare(path, old, new, local, known):
+def _renames(old, new):
+    """{new name: old name} for definitions that went and came back under another name with the same body."""
+    gone = {n: body for n, body in old["defs"].items() if n not in new["defs"]}
+    came = {n: body for n, body in new["defs"].items() if n not in old["defs"]}
+    found = {}
+    for name, body in came.items():
+        twin = next((g for g, b in gone.items() if b[0] == body[0] and g not in found.values()), None)
+        if twin:
+            found[name] = twin
+    return found
+
+
+def _between_parts(facts, local, renamed):
+    """{(owner, target)} of calls whose target an import from the project's own code binds, with renamed
+    definitions (in this commit, in any file) put back under their old names, so a rename alone changes nothing."""
+    found = set()
+    for owner, callee in facts["calls"]:
+        module, colon, rest = callee.partition(":")
+        if not colon or not _own_module(module, local):
+            continue
+        name, dot, tail = rest.partition(".")
+        found.add((renamed.get(owner, owner), f"{module}:{renamed.get(name, name)}{dot}{tail}"))
+    return found
+
+
+def _compare(path, old, new, local, known, renamed):
     """[(weight, why)] for one code file changed from `old` facts to `new` facts (None: no file on that side).
-    `known(package)` says whether the project imported that package before."""
+    `known(package)` says whether the project imported that package before; `renamed` maps new names to old ones
+    for every definition this commit renamed."""
     is_new = old is None
     found = [("big", f"new part: {path}")] if is_new else []
-    old = old or {"exact": "", "shape": "", "defs": {}, "calls": set(), "imports": set(), "names": {},
-                  "routes": set(), "fails": 0, "hosts": set(), "marks": Counter()}
-    # A function that went and one that came with the same body is a rename.
-    gone = {name: body for name, body in old["defs"].items() if name not in new["defs"]}
-    came = {name: body for name, body in new["defs"].items() if name not in old["defs"]}
-    renames = {}
-    for name, body in came.items():
-        twin = next((g for g, b in gone.items() if b == body and g not in renames.values()), None)
-        if twin:
-            renames[name] = twin
-    added = [n for n in came if n not in renames]
-    removed = [n for n in gone if n not in renames.values()]
+    old = old or _empty()
+    renames = _renames(old, new)
+    back = lambda name: renamed.get(name, renames.get(name, name))
+    added = [n for n in new["defs"] if n not in old["defs"] and n not in renames]
+    removed = [n for n in old["defs"] if n not in new["defs"] and n not in renames.values()]
     if added and not is_new:  # a new file's functions are its new part
         found.append(("behaviour", f"new function: {', '.join(sorted(added))} in {path}"))
     for route in sorted(new["routes"] - old["routes"]):
@@ -311,20 +466,30 @@ def _compare(path, old, new, local, known):
     fresh = {_outside(spec, local) for spec in imported if not _sensitive(spec)} - {None}
     for package in sorted(p for p in fresh if not known(p)):  # new to the project, not just to this file
         found.append(("behaviour", f"new outside package: {package} in {path}"))
-    for mark, (weight, words) in _MARK_WEIGHT.items():
+    reads = {(what, dotted) for _, what, dotted in new["access"]} - {(what, dotted) for _, what, dotted in old["access"]}
+    for what, dotted in sorted(reads):
+        words = "takes user input" if what == "input" else "reads a secret or setting from the environment"
+        found.append(("big", f"{path} now {words}: {dotted}"))
+    # A function that handles login, secrets or user input, whose code (not its wording) changed or went.
+    touched = sorted(
+        name for name in new["sensitive"] | {n for n in old["sensitive"]}
+        if name != MODULE and (old["defs"].get(back(name), (None, None))[1] != new["defs"].get(name, (None, None))[1])
+        and back(name) in old["defs"]
+    )
+    if touched:
+        found.append(("big", f"changed code that handles login, secrets or user input: {', '.join(touched)} in {path}"))
+    for mark, words in _MARK_WEIGHT.items():
         if new["marks"][mark] > old["marks"][mark]:
-            found.append((weight, f"{path} now {words}"))
+            found.append(("behaviour", f"{path} now {words}"))
     hosts = {h for h in new["hosts"] - old["hosts"] if h not in _LOCAL_HOSTS}
     if hosts:
         found.append(("behaviour", f"new outside service: {', '.join(sorted(hosts))} in {path}"))
-    if new["fails"] > old["fails"]:
-        found.append(("behaviour", f"new failure path (raise/throw or except/catch) in {path}"))
-    # Calls between parts: callees that start with a name this file imports from the project's own code.
-    names = {name for name, spec in {**old["names"], **new["names"]}.items() if _own_module(spec, local)}
-    now = {(renames.get(fn, fn), callee) for fn, callee in new["calls"] if callee.split(".")[0] in names}
-    before = {(fn, callee) for fn, callee in old["calls"] if callee.split(".")[0] in names}
+    failing = sorted(owner for owner, count in new["fails"].items() if count > old["fails"][back(owner)])
+    if failing:
+        found.append(("behaviour", f"new failure path (raise/throw or except/catch) in {', '.join(failing)} ({path})"))
+    now, before = _between_parts(new, local, {**renamed, **renames}), _between_parts(old, local, {})
     if now != before and not is_new:
-        moved = sorted({callee for _, callee in now ^ before})
+        moved = sorted({target for _, target in now ^ before})
         found.append(("behaviour", f"calls between parts changed: {', '.join(moved[:4])} in {path}"))
     if found:
         return found
@@ -426,32 +591,24 @@ def classify(root, start, end):
     for sha in (start, end):
         if not isinstance(sha, str) or not changes.SHA.fullmatch(sha):
             raise PlanError(f"not a full commit id: {sha!r}")
-    local, reasons, seen = None, [], {}
-
-    def known(package):
-        if package not in seen:
-            seen[package] = _imported_at(root, start, package, local)
-        return seen[package]
-
+    reasons, code, seen = [], [], {}
     for status, old_path, new_path in _diff(root, start, end):
         path = new_path or old_path
         what = kind(path)
         if what in ("python", "javascript"):
             if status.startswith("R100"):
                 reasons.append(("code", f"moved {old_path} to {new_path}"))
-                continue
-            if new_path is None:
+            elif new_path is None:
                 reasons.append(("code", f"removed {old_path}"))
-                continue
-            read = _python if what == "python" else _javascript
-            new = read(new_path, _show(root, end, new_path))
-            old_text = _show(root, start, old_path) if old_path else None
-            old = read(old_path, old_text) if old_text is not None else None
-            if new is None or old_text is not None and old is None:
-                reasons.append(("behaviour", f"the parser could not read {path}, so it is taught"))
-                continue
-            local = local if local is not None else _local_names(root, end)
-            reasons.extend(_compare(path, old, new, local, known))
+            else:
+                read = _python if what == "python" else _javascript
+                new = read(new_path, _show(root, end, new_path))
+                old_text = _show(root, start, old_path) if old_path else None
+                old = read(old_path, old_text) if old_text is not None else None
+                if new is None or old_text is not None and old is None:
+                    reasons.append(("behaviour", f"the parser could not read {path}, so it is taught"))
+                else:
+                    code.append((path, old, new))
         elif what == "manifest":
             old_text = _show(root, start, old_path) if old_path else None
             new_text = _show(root, end, new_path) if new_path else None
@@ -462,6 +619,21 @@ def classify(root, start, end):
             words = {"test": "tests only", "docs": "docs or wording", "style": "styles", "lock": "lock file",
                      "page": "page wording or markup"}.get(what, "config or other files")
             reasons.append(("", f"{words}: {path}"))
+    if code:
+        local = _local_names(root, end)
+
+        def known(package):
+            if package not in seen:
+                seen[package] = _imported_at(root, start, package, local)
+            return seen[package]
+
+        # Renames in any file of the commit, by last name, so callers updated with them are not a change.
+        renamed = {}
+        for _, old, new in code:
+            for new_name, old_name in _renames(old or _empty(), new).items():
+                renamed[new_name.rsplit(".", 1)[-1]] = old_name.rsplit(".", 1)[-1]
+        for path, old, new in code:
+            reasons.extend(_compare(path, old, new, local, known, renamed))
     weights = {weight for weight, _ in reasons}
     top = next((w for w in ("big", "behaviour", "code") if w in weights), "")
     return {"weight": top, "reasons": reasons}

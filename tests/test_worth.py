@@ -35,6 +35,40 @@ export function start() {
 }
 '''
 PAGE_JSX = 'export function Page() {\n  return <h1 className="t">Welcome</h1>;\n}\n'
+AUTH = '''\
+import os
+
+import jwt
+import stripe
+from flask_login import login_required
+
+from app import app
+
+
+@app.route("/pay", methods=["POST"])
+@login_required
+def pay():
+    stripe.Charge.create(amount=100, currency="usd")
+    return "Paid, thank you"
+
+
+def token(text):
+    return jwt.decode(text, os.environ["SECRET"], algorithms=["HS256"])
+'''
+WIDGET_JS = "export class Widget {\n  draw() {\n    return 1;\n  }\n}\n"
+JOBS = '''\
+from a_mod import run
+
+
+def nightly():
+    if run():
+        raise RuntimeError("a failed")
+    return run()
+
+
+def weekly():
+    return 7
+'''
 
 
 class WorthCase(unittest.TestCase):
@@ -47,6 +81,8 @@ class WorthCase(unittest.TestCase):
             "greet.js": "export function greet(w) {\n  return w;\n}\n", "README.md": "demo\n",
             "tests/test_app.py": "def test_x():\n    assert True\n",
             "pyproject.toml": '[project]\nname = "demo"\ndependencies = ["flask"]\n',
+            "auth.py": AUTH, "widget.js": WIDGET_JS, "jobs.py": JOBS,
+            "a_mod.py": "def run():\n    return 'a'\n", "b_mod.py": "def run():\n    return 'b'\n",
         }
         for name, text in files.items():
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -107,9 +143,9 @@ class WorthTeachingTest(WorthCase):
 
     def test_secrets_input_and_login_are_big(self):
         secret = HELPERS + "\n\ndef key():\n    import os\n    return os.environ['API_KEY']\n"
-        self.assertVerdict({"helpers.py": secret}, "big", "helpers.py now reads a secret or setting from the environment")
+        self.assertVerdict({"helpers.py": secret}, "big", "helpers.py now reads a secret or setting from the environment: os.environ[API_KEY]")
         asked = HELPERS.replace("return 'y'", "return input('name? ')")
-        self.assertVerdict({"helpers.py": asked}, "big", "helpers.py now takes user input")
+        self.assertVerdict({"helpers.py": asked}, "big", "helpers.py now takes user input: input()")
         login = "from flask_login import login_user\n" + APP
         self.assertVerdict({"app.py": login}, "big", "login or payments code: flask_login in app.py")
 
@@ -120,12 +156,12 @@ class WorthTeachingTest(WorthCase):
 
     def test_changed_calls_between_parts_are_behaviour(self):
         self.assertVerdict({"app.py": APP.replace("from helpers import shared", "from helpers import shared, other").replace("shared()", "other()")},
-                           "behaviour", "calls between parts changed: other, shared in app.py")
+                           "behaviour", "calls between parts changed: helpers:other, helpers:shared in app.py")
         # A call to the standard library is not a call between parts.
         self.assertVerdict({"helpers.py": HELPERS.replace("return 'x'", "return str(len('x'))")}, "code", "changed code inside existing functions: helpers.py")
 
     def test_a_new_package_or_service_is_behaviour_once(self):
-        fetch = HELPERS + "\n\ndef fetch():\n    return 'https://api.weather.example.net/today'\n"
+        fetch = HELPERS + "\n\ndef fetch(get):\n    return get('https://api.weather.example.net/today')\n"
         self.assertVerdict({"helpers.py": "import requests\n" + fetch}, "behaviour", "new outside package: requests in helpers.py")
         self.assertIn("new outside service: api.weather.example.net in helpers.py", [w for _, w in self.change({"helpers.py": fetch})["reasons"]])
         reasons = [w for _, w in self.change({"helpers.py": "from flask import jsonify\n" + HELPERS})["reasons"]]
@@ -135,12 +171,68 @@ class WorthTeachingTest(WorthCase):
 
     def test_a_new_failure_path_is_behaviour(self):
         failing = HELPERS.replace("return 'y'", "raise ValueError('no')")
-        self.assertVerdict({"helpers.py": failing}, "behaviour", "new failure path (raise/throw or except/catch) in helpers.py")
+        self.assertVerdict({"helpers.py": failing}, "behaviour", "new failure path (raise/throw or except/catch) in other (helpers.py)")
         js = SERVER_JS.replace("return app.listen(3000);", "try {\n    return app.listen(3000);\n  } catch (e) {\n    return null;\n  }")
-        self.assertVerdict({"server.js": js}, "behaviour", "new failure path (raise/throw or except/catch) in server.js")
+        self.assertVerdict({"server.js": js}, "behaviour", "new failure path (raise/throw or except/catch) in start (server.js)")
 
     def test_code_the_parser_cannot_read_is_taught(self):
         self.assertVerdict({"helpers.py": "def broken(:\n"}, "behaviour", "the parser could not read helpers.py, so it is taught")
+
+
+class ReviewCasesTest(WorthCase):
+    """Codex round 1 on PR #96: changes the first classifier missed or taught wrongly."""
+
+    def test_changed_login_payments_and_secret_code_is_big(self):
+        why = "changed code that handles login, secrets or user input: pay in auth.py"
+        self.assertVerdict({"auth.py": AUTH.replace("@login_required\n", "")}, "big", why)
+        self.assertVerdict({"auth.py": AUTH.replace("amount=100", "amount=1")}, "big", why)
+        self.assertVerdict({"auth.py": AUTH.replace('algorithms=["HS256"]', 'options={"verify_signature": False}')}, "big",
+                           "changed code that handles login, secrets or user input: token in auth.py")
+        self.assertVerdict({"auth.py": AUTH + '\nDEBUG = os.environ.get("DEBUG")\n'}, "big",
+                           "auth.py now reads a secret or setting from the environment: os.environ.get[DEBUG]")
+        posted = HELPERS + "\n\ndef save():\n    from flask import request\n    return request.json\n"
+        self.assertVerdict({"helpers.py": posted}, "big", "helpers.py now takes user input: request.json")
+        # Its wording is still only wording.
+        self.assertVerdict({"auth.py": AUTH.replace("Paid, thank you", "Thanks!")}, "code", "wording only: auth.py")
+
+    def test_nested_functions_methods_and_routes_in_a_factory(self):
+        nested = HELPERS.replace("    return 'y'\n", "    def inner():\n        return 'y'\n    return inner()\n")
+        self.assertVerdict({"helpers.py": nested}, "behaviour", "new function: other.inner in helpers.py")
+        conditional = HELPERS + "\n\nif True:\n    def maybe():\n        return 1\n"
+        self.assertVerdict({"helpers.py": conditional}, "behaviour", "new function: maybe in helpers.py")
+        method = WIDGET_JS.replace("  draw() {", "  size() {\n    return 2;\n  }\n  draw() {")
+        self.assertVerdict({"widget.js": method}, "behaviour", "new function: Widget.size in widget.js")
+        factory = HELPERS + '\n\ndef create(app):\n    @app.get("/health")\n    def health():\n        return "ok"\n    return app\n'
+        self.assertVerdict({"helpers.py": factory}, "big", "new route: GET /health in helpers.py")
+
+    def test_more_route_forms(self):
+        self.assertVerdict({"app.py": APP + '\napp.add_url_rule("/home", view_func=index)\n'}, "big", "new route: ROUTE /home in app.py")
+        self.assertVerdict({"urls.py": 'from django.urls import path\nfrom views import home\nurlpatterns = [path("new/", home)]\n'},
+                           "big", "new route: PATH /new/ in urls.py")
+        self.assertVerdict({"auth.py": AUTH.replace('methods=["POST"]', 'methods=["GET", "POST"]')}, "big", "new route: GET,POST /pay in auth.py")
+
+    def test_calls_follow_the_import_not_the_spelling(self):
+        self.assertVerdict({"jobs.py": JOBS.replace("from a_mod import run", "from b_mod import run")}, "behaviour",
+                           "calls between parts changed: a_mod:run, b_mod:run in jobs.py")
+        self.assertVerdict({"jobs.py": JOBS + "\nrun()\n"}, "behaviour", "calls between parts changed: a_mod:run in jobs.py")
+        verdict = self.change({"a_mod.py": "def start():\n    return 'a'\n", "jobs.py": JOBS.replace("run", "start")})
+        self.assertEqual(verdict["weight"], "code", verdict["reasons"])  # a rename and its callers
+
+    def test_an_address_in_prose_is_not_a_service(self):
+        documented = HELPERS.replace("def shared():\n", 'def shared():\n    """See https://docs.python.org/3/."""\n')
+        self.assertVerdict({"helpers.py": documented}, "code", "comments or formatting only: helpers.py")
+        linked = PAGE_JSX.replace('<h1 className="t">Welcome</h1>', '<a href="https://help.example.net/">Welcome</a>')
+        self.assertEqual(self.change({"page.jsx": linked})["weight"], "code")
+        called = HELPERS + "\n\ndef fetch(get):\n    return get('https://api.example.net/x')\n"
+        self.assertIn("new outside service: api.example.net in helpers.py", [w for _, w in self.change({"helpers.py": called})["reasons"]])
+
+    def test_a_failure_path_moved_to_another_function_is_new(self):
+        moved = JOBS.replace('    if run():\n        raise RuntimeError("a failed")\n', "").replace(
+            "    return 7\n", '    if not run():\n        raise RuntimeError("no")\n    return 7\n')
+        self.assertVerdict({"jobs.py": moved}, "behaviour", "new failure path (raise/throw or except/catch) in weekly (jobs.py)")
+
+    def test_a_test_fixtures_manifest_is_a_test(self):
+        self.assertVerdict({"tests/fixtures/package.json": '{"dependencies": {"left-pad": "1"}}'}, "", "tests only: tests/fixtures/package.json")
 
 
 class ThresholdTest(WorthCase):

@@ -108,6 +108,17 @@ class LearningLogTest(MergeCase):
                 self.assertEqual(self.post(self.body(), headers=headers)[0], 403)
         self.assertFalse(self.home.exists(), "nothing written, not even the folder")
 
+    def test_a_saved_edits_lesson_is_logged_under_its_own_range(self):
+        (self.root / "beta.py").write_text("def main():\n    return 3\n")  # saved, not committed (#9348)
+        server = self.serve(changes.snapshot(self.root))
+        end = changes.saved_commit(self.root)
+        body = self.body(**{"from": self.end, "to": end}, question_id="component:python:beta")
+        self.assertEqual(self.post(body, server=server)[0], 200)
+        self.assertEqual(self.lines()[-1]["to"], end)
+        (self.root / "beta.py").write_text("def main():\n    return 4\n")  # saved again after the overview was drawn
+        later = self.body(**{"from": end, "to": changes.saved_commit(self.root)}, question_id="component:python:beta")
+        self.assertEqual(self.post(later, server=server)[0], 409)
+
     def test_the_log_only_grows_and_one_merge_is_asked_once(self):
         self.post(self.body())
         first = self.log.read_bytes()

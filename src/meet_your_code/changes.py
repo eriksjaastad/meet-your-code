@@ -8,6 +8,9 @@ overview was drawn from exactly `end` with no uncommitted change to code it char
 listed and the reason said, never placed in parts the code at `end` may not have.
 A changed file in no part, and a deleted file, are named as such.
 
+A lesson on saved, uncommitted edits (#9348) ends at `saved_commit`, the working tree made a commit no branch
+points at; the snapshot keeps the working tree's tree, so an overview drawn from those very files matches it.
+
 Known limit (accepted by Erik, 2026-12-04): the uncommitted-change check looks only at charted
 files, manifests read and files a reader would chart. Three uncommitted inputs can still make
 the parts wrong while it says "match": a path alias edited in tsconfig.json, a manifest edited
@@ -16,7 +19,9 @@ in a parent folder, and a git-ignored source file the overview read. The page sa
 
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from meet_your_code import built, javascript
@@ -28,16 +33,24 @@ MAX_COMMITS = 50  # a merge of a long branch still lists the first ones; the res
 GIT_SECONDS = 10
 # A hook exports these for its own repository; the server it starts must find the repository from its folder.
 HOOK_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR")
+SAVED_SUBJECT = "Saved edits, not committed"
+SAVED_BY = {  # the same for every saved-edits commit, so the same code makes the same commit
+    "GIT_AUTHOR_NAME": "Meet Your Code", "GIT_AUTHOR_EMAIL": "lessons@meet-your-code.invalid",
+    "GIT_COMMITTER_NAME": "Meet Your Code", "GIT_COMMITTER_EMAIL": "lessons@meet-your-code.invalid",
+    "GIT_AUTHOR_DATE": "@0 +0000", "GIT_COMMITTER_DATE": "@0 +0000",
+}
 
 
-def _run(root, *args):
-    """git's finished process in `root` (never a shell, time-limited, messages in English), or a PlanError."""
+def _run(root, *args, stdin=None, extra=None):
+    """git's finished process in `root` (never a shell, time-limited, messages in English), or a PlanError.
+    `stdin` is text for git to read; `extra` adds environment variables."""
     env = {k: v for k, v in os.environ.items() if k not in HOOK_ENV}
     env["LC_ALL"] = "C"  # "not a git repository" is read below
+    env.update(extra or {})
     try:
         return subprocess.run(
             ["git", *args], cwd=root, capture_output=True, encoding="utf-8", errors="replace",
-            timeout=GIT_SECONDS, env=env,
+            timeout=GIT_SECONDS, env=env, input=stdin,
         )
     except subprocess.TimeoutExpired:
         raise PlanError(f"git {args[0]} did not answer in {GIT_SECONDS} s") from None
@@ -45,9 +58,9 @@ def _run(root, *args):
         raise PlanError(f"git could not run: {exc}") from None
 
 
-def _git(root, *args):
+def _git(root, *args, stdin=None, extra=None):
     """git's output in `root`, or a PlanError saying why there is none."""
-    done = _run(root, *args)
+    done = _run(root, *args, stdin=stdin, extra=extra)
     if done.returncode != 0:
         raise PlanError(f"git {args[0]} failed: {done.stderr.strip() or f'exit {done.returncode}'}")
     return done.stdout
@@ -73,7 +86,54 @@ def snapshot(target):
         folder, "status", "--porcelain", "-z", "--no-renames", "--ignore-submodules=none", "--untracked-files=all", "--", "."
     )
     dirty = sorted(entry[3:].removeprefix(prefix) for entry in status.split("\0") if entry)
-    return {"root": folder, "head": head.stdout.strip() if head.returncode == 0 else None, "dirty": dirty}
+    snap = {"root": folder, "head": head.stdout.strip() if head.returncode == 0 else None, "dirty": dirty}
+    # What a saved-edits lesson's last commit is matched by (#9348); saves that put HEAD's code back match too.
+    if dirty:
+        snap["tree"] = _worktree_tree(folder)
+    elif snap["head"]:
+        snap["tree"] = _git(folder, "rev-parse", f"{snap['head']}^{{tree}}").strip()
+    return snap
+
+
+def _worktree_tree(root):
+    """The tree of the whole working tree as saved now, untracked files git does not ignore included. Built in
+    a copy of the index, so the real index and the files are untouched."""
+    index = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-path", "index").strip())
+    with tempfile.TemporaryDirectory() as scratch:
+        own = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        if index.exists():
+            shutil.copyfile(index, own["GIT_INDEX_FILE"])  # its file stats spare git hashing unchanged files again
+        _git(root, "add", "-A", "--", ":/", extra=own)
+        return _git(root, "write-tree", extra=own).strip()
+
+
+def _commit(root, tree, *parents):
+    """A commit of `tree` that no branch points at (git's gc removes it in time). Fixed names and dates make
+    the same code the same commit, so a lesson on it keeps one identity in the learning log."""
+    parents = [word for parent in parents for word in ("-p", parent)]
+    return _git(root, "commit-tree", "--no-gpg-sign", tree, *parents, "-m", SAVED_SUBJECT, extra=SAVED_BY).strip()
+
+
+def saved_commit(root):
+    """The working tree as saved now, as a commit on HEAD (none before the first commit): where a lesson on
+    saved, uncommitted edits ends (#9348), so the merge lesson's page and log serve it unchanged."""
+    head = _run(root, "rev-parse", "-q", "--verify", "HEAD^{commit}")
+    return _commit(root, _worktree_tree(root), *([head.stdout.strip()] if head.returncode == 0 else []))
+
+
+def empty_commit(root):
+    """A commit of no files: where the first saved-edits lesson starts before a repository's first commit."""
+    return _commit(root, _git(root, "hash-object", "-t", "tree", "-w", "--stdin", stdin="").strip())
+
+
+def drawn_head(snap, end):
+    """The commit the overview at `snap` counts as drawn from, for a lesson ending at `end`: `end` itself when it is
+    a saved-edits commit of exactly the working tree the overview was drawn from, else HEAD."""
+    if snap.get("tree") and isinstance(end, str) and SHA.fullmatch(end) and end != snap["head"]:
+        tree = _run(snap["root"], "rev-parse", "-q", "--verify", f"{end}^{{tree}}")
+        if tree.returncode == 0 and tree.stdout.strip() == snap["tree"]:
+            return end
+    return snap["head"]
 
 
 def _readable(root, path):
@@ -152,7 +212,10 @@ def changes(snap, payload, start, end):
     root = snap["root"]
     changed, deleted = changed_files(root, start, end)
     subjects, total = commit_subjects(root, start, end)
-    drawn = "other_commit" if snap["head"] != end else "uncommitted" if _touches_chart(snap, payload) else "match"
+    if drawn_head(snap, end) != end:
+        drawn = "other_commit"
+    else:  # a saved-edits commit of the working tree drawn from matches it, uncommitted edits and all
+        drawn = "uncommitted" if end == snap["head"] and _touches_chart(snap, payload) else "match"
     hit, placed = [], set()
     if drawn == "match":
         for part in parts(payload):

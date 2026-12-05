@@ -227,6 +227,27 @@ class ChangesServerTest(MergeCase):
         status, body = self.get(self.serve({"error": "git rev-parse failed: bad config"}), "/changes.json")
         self.assertEqual((status, json.loads(body)), (500, {"error": "git rev-parse failed: bad config"}))
 
+    def test_latest_json_gives_the_recorded_range_and_counts_only_a_tabs_asks(self):
+        # #9347: an open lesson tab polls this; `lessons open` peeks to decide whether to open one.
+        server = self.serve(self.snap)
+        latest = self.root / ".git" / "meet-your-code-lessons.latest"
+        status, body = self.get(server, "/latest.json?peek")
+        self.assertEqual((status, json.loads(body)), (200, {"from": None, "to": None, "polled": None}))
+        latest.write_text(f"{self.start} {self.end}\n")
+        self.assertIsNone(json.loads(self.get(server, "/latest.json?peek")[1])["polled"], "a peek is not a tab")
+        self.assertEqual(json.loads(self.get(server, "/latest.json")[1]), {"from": self.start, "to": self.end, "polled": None})
+        polled = json.loads(self.get(server, "/latest.json?peek")[1])["polled"]
+        self.assertIsInstance(polled, float)
+        self.assertLess(polled, 5)
+        latest.write_text("half a line")
+        status, body = self.get(server, "/latest.json")
+        self.assertEqual(status, 500)
+        self.assertIn("could not read", json.loads(body)["error"])
+
+    def test_without_git_there_is_no_latest_json(self):
+        self.assertEqual(self.get(self.serve(None), "/latest.json")[0], 404)
+        self.assertEqual(self.get(self.serve({"error": "bad config"}), "/latest.json")[0], 404)
+
     def test_the_command_says_when_git_cannot_be_read_and_still_serves_the_overview(self):
         err = io.StringIO()
         with (

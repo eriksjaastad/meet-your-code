@@ -3,10 +3,11 @@
 import http.server
 import json
 import sys
+import time
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from meet_your_code import changes, learning, teach, teacher
+from meet_your_code import changes, learning, lessons, teach, teacher
 from meet_your_code.connections import ConnectionFailed, Mock
 from meet_your_code.state import PlanError
 
@@ -21,7 +22,7 @@ MAX_POST_BYTES = 64_000
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/teacher` and `/lesson-log` on localhost."""
+    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/latest.json`, `/teacher` and `/lesson-log` on localhost."""
 
     def _write_json(self, status: int, body: dict | bytes) -> None:
         """Write a JSON response with `status` and `Content-Type: application/json; charset=utf-8`."""
@@ -32,7 +33,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/events`, and allowlisted static assets."""
+        """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/latest.json`, `/events`, and allowlisted static assets."""
         # The request line as sent: self.path has leading slashes folded away.
         path = self.requestline.split()[1].partition("?")[0]
         if path == "/overview.json":
@@ -47,6 +48,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.changes()
         if path == "/learning.json":
             return self.learning()
+        if path == "/latest.json":
+            return self.latest()
         if path == "/events":
             if self.server.hub is None:
                 return self.send_error(404)
@@ -189,6 +192,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._write_json(500, {"error": f"could not read the learning log: {exc}"})
         return self._write_json(200, found)
 
+    def latest(self):
+        """The newest lesson range `lessons open` recorded for this checkout (#9347): an open lesson tab asks every
+        few seconds and shows a new one in place, so the browser never comes to the front. `polled` is how many
+        seconds ago a tab last asked; `?peek` (what `lessons open` sends to decide whether to open one) is not counted."""
+        if self.server.latest_file is None:
+            return self.send_error(404)
+        try:
+            start, end = self.server.latest_file.read_text().split()
+        except FileNotFoundError:  # no lesson opened for this checkout yet
+            start = end = None
+        except (OSError, ValueError) as exc:
+            return self._write_json(500, {"error": f"could not read {self.server.latest_file}: {exc}"})
+        now, last = time.monotonic(), self.server.polled
+        if "peek" not in parse_qs(self.requestline.split()[1].partition("?")[2], keep_blank_values=True):
+            self.server.polled = now
+        return self._write_json(200, {"from": start, "to": end, "polled": None if last is None else round(now - last, 1)})
+
     def events(self):
         """Stream newer state messages from the hub as Server-Sent Events with periodic keep-alives."""
         self.send_response(200)
@@ -233,7 +253,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.teach_packet = None
         self.teach_json = None
         self.teacher_connection = None
-        self.overview = self.git = None
+        self.overview = self.git = self.latest_file = None
 
     def _start(self, port):
         """Verify all static page assets exist, refuse port 80, and bind the server to 127.0.0.1."""
@@ -280,3 +300,7 @@ class OverviewServer(Server):
         # /changes.json maps a merge's files onto this payload, so it needs the parsed form and where it was drawn.
         self.overview = payload if isinstance(payload, dict) else json.loads(self.overview_json)
         self.git = git  # changes.snapshot as the payload was drawn, None outside git, or {"error": why}
+        # /latest.json: the lesson range `lessons open` last recorded, and when a lesson tab last asked for it.
+        git_dir = git and "error" not in git and lessons._git(git["root"], "rev-parse", "--absolute-git-dir")
+        self.latest_file = lessons.latest_file(git_dir) if git_dir else None
+        self.polled = None

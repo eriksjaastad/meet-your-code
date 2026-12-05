@@ -239,18 +239,66 @@ def _restart(root, port, wait, git_dir, state):
 
 
 def _open_browser(url):
-    """Open the lesson in the browser; MEET_YOUR_CODE_OPEN=print prints the address instead (tests, checks)."""
+    """Open the lesson in the browser without bringing it to the front (#9347): on macOS `open -g` leaves the app
+    in use where it is. MEET_YOUR_CODE_OPEN=print prints the address instead (tests, checks)."""
     if os.environ.get("MEET_YOUR_CODE_OPEN") == "print":
         print(url, flush=True)
+    elif sys.platform == "darwin":
+        try:
+            done = subprocess.run(["open", "-g", url], capture_output=True, text=True, timeout=20, check=False)
+        except subprocess.TimeoutExpired:
+            raise OSError(f"open -g did not answer in 20 s; the lesson is at {url}") from None
+        if done.returncode != 0:
+            raise OSError(f"open -g could not open the lesson ({done.stderr.strip()}); it is at {url}")
     elif not webbrowser.open(url):
         raise OSError(f"no browser could be opened; the lesson is at {url}")
 
 
-def open_lesson(root, start, end, opener=_open_browser):
-    """Serve `root`'s overview on its port and open it on the merge range start..end."""
+WATCHED = 10  # seconds: an open lesson tab asks every 3 s, so one quieter than this is taken as closed
+
+
+def latest_file(git_dir):
+    """Where `lessons open` records the newest range for a checkout; the server's /latest.json reads it."""
+    return Path(git_dir) / "meet-your-code-lessons.latest"
+
+
+def _watched(root, git_dir):
+    """Whether a lesson tab polled this checkout's server in the last WATCHED seconds (it then updates itself)."""
+    earlier = _earlier(Path(git_dir) / "meet-your-code-lessons.server", root)
+    if earlier is None:
+        return False
     try:
-        url = lesson_url(_server_port(Path(root)), start, end)
-        opener(url)
+        with urlopen(f"http://127.0.0.1:{earlier[0]}/latest.json?peek", timeout=2) as answer:
+            polled = json.load(answer).get("polled")
+    except (OSError, ValueError, AttributeError):  # governance: allow-silent SF002: a server that cannot say has no tab to count on, so the tab is opened
+        return False
+    return isinstance(polled, (int, float)) and polled < WATCHED
+
+
+def _record_latest(git_dir, start, end):
+    """Record start..end as the checkout's newest lesson, whole or not at all, for an open tab to pick up."""
+    lesson_url(0, start, end)  # only full commit ids are recorded
+    path = latest_file(git_dir)
+    part = path.with_name(path.name + ".part")
+    part.write_text(f"{start} {end}\n")
+    os.replace(part, path)
+
+
+def open_lesson(root, start, end, opener=_open_browser):
+    """Serve `root`'s overview on its port and show it on the merge range start..end. A lesson tab already open
+    for this checkout picks the range up by itself, so the browser is asked only when none is (#9347)."""
+    try:
+        root = Path(root)
+        git_dir = _git(root, "rev-parse", "--absolute-git-dir")
+        if git_dir is None:
+            raise OSError(f"{root} is not a git repository")
+        watched = _watched(root, git_dir)
+        _record_latest(git_dir, start, end)
+        url = lesson_url(_server_port(root), start, end)
+        if watched:
+            print(f"meet-your-code: the open lesson tab shows {url} by itself", flush=True)
+        else:
+            opener(url)
     except (OSError, ValueError) as exc:
         return _fail(str(exc))
     return 0

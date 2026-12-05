@@ -1748,8 +1748,15 @@ async function getJson(path, fetchFn) {
   }
 }
 
-/** Fetch `/overview.json` from the local server and mount the overview app into `root`. */
-export async function boot(root) {
+/** Fetch `/overview.json` from the local server and mount the overview app into `root` for the range in `search`;
+ * resolves to the element it drew into. A redraw replaces `root` with an empty copy, so no click is handled twice. */
+export async function boot(root, search = globalThis.location?.search) {
+  if (root.dataset?.mounted) {
+    const fresh = root.cloneNode(false);
+    root.replaceWith(fresh);
+    root = fresh;
+  }
+  if (root.dataset) root.dataset.mounted = "1";
   try {
     const response = await fetch("/overview.json", { cache: "no-store" });
     if (!response.ok) {
@@ -1759,13 +1766,73 @@ export async function boot(root) {
     if (data?.project && typeof document !== "undefined") {
       document.title = `Meet Your Code — ${data.project}`;
     }
-    createApp(root, data, await loadTeach(), postTeacher, modeStore, await loadChanges(globalThis.location?.search), postLessonLog, loadLearning);
+    createApp(root, data, await loadTeach(), postTeacher, modeStore, await loadChanges(search), postLessonLog, loadLearning);
   } catch (err) {
     root.innerHTML = `<div class="ov-error">Could not load project overview: ${esc(err?.message || err)}</div>`;
   }
+  return root;
+}
+
+export const POLL_MS = 3000;
+// The favicon while a new lesson waits unseen: a red dot.
+export const DOT_ICON =
+  "data:image/svg+xml," +
+  encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="#d9534f"/></svg>');
+
+/** `title` with "(n new) " in front while n lessons arrived unseen, and without it at 0. */
+export function markedTitle(title, n) {
+  const plain = String(title).replace(/^\(\d+ new\) /, "");
+  return n > 0 ? `(${n} new) ${plain}` : plain;
+}
+
+/** Ask `/latest.json` every `every` ms for the newest lesson range (#9347) and call `onNew(range)` when it differs
+ * from the first one seen. A 404 (no lessons for this folder) stops asking. */
+export function watchLatest(onNew, { fetchFn = fetch, every = POLL_MS, later = setTimeout } = {}) {
+  let seen;
+  async function tick() {
+    try {
+      const response = await fetchFn("/latest.json", { cache: "no-store" });
+      if (response.status === 404) return;
+      const said = response.ok ? await response.json() : null;
+      if (said) {
+        const key = said.from && said.to ? `${said.from}..${said.to}` : "";
+        if (seen !== undefined && key && key !== seen) await onNew(said);
+        seen = key;
+      }
+    } catch {
+      // The server restarts for each new lesson, so a failed ask is expected: ask again next time.
+    }
+    later(tick, every);
+  }
+  tick();
+}
+
+/** Keep a lesson tab on the newest lesson without taking focus (#9347): a new range is drawn in place, and while
+ * the tab is not being looked at its title counts the new ones and its favicon gets a dot, both cleared on view. */
+function followLessons(root) {
+  const icon = document.querySelector('link[rel="icon"]');
+  const plainIcon = icon?.getAttribute("href");
+  let unseen = 0;
+  const mark = () => {
+    document.title = markedTitle(document.title, unseen);
+    icon?.setAttribute("href", unseen ? DOT_ICON : plainIcon);
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    unseen = 0;
+    mark();
+  });
+  watchLatest(async (range) => {
+    const search = `?${new URLSearchParams({ from: range.from, to: range.to })}`;
+    history.replaceState(history.state, "", search);
+    root = await boot(root, search);
+    if (document.hidden) unseen += 1;
+    mark();
+  });
 }
 
 if (typeof document !== "undefined" && typeof fetch === "function") {
   const root = document.getElementById("app");
-  if (root) boot(root);
+  // Only a lesson tab (opened on a range) follows new lessons; the plain overview stays as drawn.
+  if (root) boot(root).then((drawn) => new URLSearchParams(location.search).get("to") && followLessons(drawn));
 }

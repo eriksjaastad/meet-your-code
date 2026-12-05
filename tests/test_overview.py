@@ -98,10 +98,10 @@ class OverviewTest(unittest.TestCase):
             self.assertNotIn("vendor/", fid)
         self.assertTrue({"commands", "scripts"} <= {g["kind"] for g in res["components"]["groups"]})
         ids_resolve(self, res["components"], res["boxes"])
-        # main.js listens on the page; overview.js starts by calling boot() at top level.
+        # main.js listens on the page, and so does overview.js since it marks a lesson tab until viewed (#9347).
         kinds = {c["name"]: c["kind"] for c in res["js_components"]["components"]}
         self.assertEqual(kinds.get("main"), "web pages", kinds)
-        self.assertEqual(kinds.get("overview"), "scripts", kinds)
+        self.assertEqual(kinds.get("overview"), "web pages", kinds)
         names = {p["name"] for p in res["packages"]}
         self.assertTrue({"tree-sitter", "elkjs", "roughjs"} <= names)
 

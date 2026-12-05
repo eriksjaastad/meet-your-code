@@ -29,6 +29,8 @@ import {
   loadLearning,
   LEARNING_TITLE,
   NOTHING_NEW,
+  STALE_PAGE,
+  boot,
   TEACH_TITLE,
   NO_LESSONS,
   renderLearning,
@@ -614,6 +616,39 @@ test("Teach me drops a late answer after another click and notes only a lesson d
   click({ "data-action": "teach-open", "data-part": UTIL });
   await tick();
   assert.deepEqual(notes, [DEMO]);
+});
+
+test("boot notes lessons with the commit its chart and lessons came from, and none when a restart fell between its reads", async (t) => {
+  const A = "a".repeat(40);
+  const B = "b".repeat(40);
+  const teach = lessonTeach();
+  const run = async (overviewAt, teachAt, taughtAt) => {
+    const posts = [];
+    const json = (body, at) => new Response(JSON.stringify(body), { headers: at ? { "X-Meet-Your-Code-At": at } : {} });
+    t.mock.method(globalThis, "fetch", async (path, init) => {
+      if (init?.method === "POST") return posts.push(JSON.parse(init.body)), json({ taught: [] });
+      if (path === "/overview.json") return json(samplePythonData(), overviewAt);
+      if (path === "/teach.json") return json(teach, teachAt);
+      if (path === "/taught.json") return json({ at: taughtAt, parts: {} });
+      return new Response("", { status: 404 });
+    });
+    const { root, click } = fakeRoot();
+    root.dataset = {};
+    await boot(root, "");
+    const home = root.innerHTML; // the first screen, where "From where I left off" says why it cannot go on
+    click({ "data-action": "teach-open", "data-part": "component:python:demo" });
+    await new Promise((r) => setTimeout(r, 0));
+    t.mock.restoreAll();
+    return { html: home, posts };
+  };
+  const agreed = await run(A, A, A);
+  assert.deepEqual(agreed.posts, [{ part: "component:python:demo", at: A }]);
+  assert.equal(agreed.html.includes(STALE_PAGE), false);
+  for (const [o, te, ta] of [[A, B, B], [A, A, B]]) {
+    const stale = await run(o, te, ta);
+    assert.deepEqual(stale.posts, [], `${o[0]} ${te[0]} ${ta[0]}: nothing noted`);
+    assert.ok(stale.html.includes(STALE_PAGE));
+  }
 });
 
 test("Teach me says where you left off could not be read, says a failed note once, and is absent on /try/", async () => {

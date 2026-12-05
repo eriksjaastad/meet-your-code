@@ -1,7 +1,7 @@
 // The overview page's modules as functions, then once in a real browser against `meet-your-code DIR`.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -48,6 +48,8 @@ import {
   DOT_ICON,
   markedTitle,
   watchLatest,
+  lessonKey,
+  REVIEW_TITLES,
 } from "../src/meet_your_code/page/overview.js";
 
 function samplePythonData() {
@@ -2174,6 +2176,17 @@ test("watchLatest catches up a tab opened on an older range, and tries a failed 
   assert.deepEqual(seen, ["b..c", "b..c"], "the first redraw failed, the second worked, the third ask is quiet");
 });
 
+test("a scheduled review on the range on show is news, and names itself with its quiet changes counted (#9351)", async () => {
+  assert.equal(lessonKey({ from: "a", to: "b", review: "daily" }), "a..b daily");
+  assert.deepEqual((await watched("a..b", [{ from: "a", to: "b", review: "daily" }, { status: 404 }])).seen, ["a..b"]);
+  assert.deepEqual((await watched("a..b daily", [{ from: "a", to: "b", review: "daily" }, { status: 404 }])).seen, []);
+  const html = renderChanges({ ...sampleChanges(), review: "weekly", quiet: [{ what: "3 small <text> edits" }, { what: 4 }] });
+  assert.ok(html.includes(`<h2 class="ov-section-head">${REVIEW_TITLES.weekly}</h2>`));
+  assert.ok(html.includes("Small changes, no lesson needed: 3 small &lt;text&gt; edits."), "escaped, the bad entry left out");
+  assert.ok(html.indexOf("ov-quiet") < html.indexOf("Parts of your program it changed"), "the overview before the lessons");
+  assert.ok(renderChanges(sampleChanges()).includes(CHANGES_TITLE), "a merge's lesson keeps its own title");
+});
+
 // #9347 in a real browser: a second lesson reaches the open tab by itself, `lessons open` does not open the browser
 // again, and while the tab is not looked at its title and favicon say so, until it is looked at.
 test("an open lesson tab shows the next lesson in place and marks it until viewed", { timeout: 120_000 }, async () => {
@@ -2238,6 +2251,14 @@ test("an open lesson tab shows the next lesson in place and marks it until viewe
     await visible(true);
     assert.equal(await page.title(), title);
     assert.equal(await page.locator('link[rel="icon"]').getAttribute("href"), "data:,");
+
+    // #9351: a scheduled review on the same range is news too; it names itself and counts the quiet changes.
+    writeFileSync(join(home, "quiet.jsonl"), JSON.stringify({ repo: realpathSync(dir), to: third, reasons: ["wording only: a.py"] }) + "\n");
+    const review = "import sys; from meet_your_code import lessons; sys.exit(lessons.open_lesson(*sys.argv[1:4], review='daily'))";
+    execFileSync("uv", ["run", "-q", "python", "-c", review, dir, second, third], { env, timeout: 90_000 });
+    await page.locator(".ov-changes h2", { hasText: "Your daily review" }).waitFor({ timeout: 30_000 });
+    assert.equal(await page.locator(".ov-quiet").innerText(), "Small changes, no lesson needed: 1 small text edit.");
+    assert.equal(new URL(page.url()).searchParams.get("review"), "daily");
     assert.deepEqual(errors, []);
 
     // Closing the tab tells the server, so the next lesson opens a tab again (in the background).

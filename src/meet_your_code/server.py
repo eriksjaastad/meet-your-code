@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from meet_your_code import changes, learning, lessons, taught, teach, teacher
+from meet_your_code import changes, learning, lessons, schedule, taught, teach, teacher
 from meet_your_code.connections import ConnectionFailed, Mock
 from meet_your_code.state import PlanError
 
@@ -186,7 +186,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if "error" in snap:
             return self._write_json(500, {"error": snap["error"]})
         query = parse_qs(self.requestline.split()[1].partition("?")[2])
-        start, end = (query.get(name, [""])[-1] for name in ("from", "to"))
+        start, end, review = (query.get(name, [""])[-1] for name in ("from", "to", "review"))
         try:
             found = changes.changes(snap, self.server.overview, start, end)
             if found["drawn"] == "match":  # which of its parts were taught before and have not changed since (#9349)
@@ -195,6 +195,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._write_json(400, {"error": str(exc)})
         except OSError as exc:
             return self._write_json(500, {"error": f"could not read what was taught before: {exc}"})
+        if review in lessons.REVIEWS:  # a scheduled session also counts the small changes no lesson opened for (#9351)
+            try:
+                found.update({"review": review, "quiet": schedule.quiet_counts(snap["root"], start, end)})
+            except OSError as exc:
+                return self._write_json(500, {"error": f"could not count the small changes: {exc}"})
         # The range the answer is logged under, and whether this merge's question was already answered or skipped.
         try:
             asked = learning.asked(Path(snap["root"]).resolve(), start, end)
@@ -272,16 +277,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.end_headers()
         latest = lessons.latest_file(self.server.lesson_dir)
         try:
-            start, end = latest.read_text().split()
+            start, end, *review = latest.read_text().split()  # then a scheduled session's kind, if one (#9351)
+            if review not in ([], *([kind] for kind in lessons.REVIEWS)):
+                raise ValueError(f"not a lesson's range: {' '.join([start, end, *review])!r}")
         except FileNotFoundError:  # no lesson opened for this checkout yet
             start = end = None
+            review = []
         except (OSError, ValueError) as exc:
             return self._write_json(500, {"error": f"could not read {latest}: {exc}"})
         try:
             polled.touch()
         except OSError as exc:
             return self._write_json(500, {"error": f"could not note this tab in {polled}: {exc}"})
-        return self._write_json(200, {"from": start, "to": end})
+        return self._write_json(200, {"from": start, "to": end, **({"review": review[0]} if review else {})})
 
     def events(self):
         """Stream newer state messages from the hub as Server-Sent Events with periodic keep-alives."""

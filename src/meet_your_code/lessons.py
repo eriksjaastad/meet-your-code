@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
-from meet_your_code import worth
+from meet_your_code import schedule, worth
 from meet_your_code.state import PlanError
 
 MARKER = "# meet-your-code lessons hook: `meet-your-code lessons off` removes it"
@@ -27,6 +27,8 @@ PORT = 8765
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # Each trigger is one git hook; one trigger is on at a time.
 TRIGGERS = {"merge": "post-merge", "commit": "post-commit"}
+# The scheduled sessions (#9351): the reviews, and the one at a snooze's end over the lessons it held.
+REVIEWS = ("daily", "weekly", "snooze")
 
 
 def dispatch(name):
@@ -272,16 +274,29 @@ def check_and_open(root, start, end):
         verdict = worth.classify(root, start, end)
     except (PlanError, OSError, TypeError) as exc:  # unsure is taught: a missed lesson is worse than one extra tab
         print(f"meet-your-code: could not tell whether this change is worth teaching ({exc}); opening it", flush=True)
-        return open_lesson(root, start, end)
+        return _open_or_hold(root, start, end)
     if worth.teaches(verdict, level):
         if _superseded(root, end):
             print(f"meet-your-code: a newer lesson is already open; {end[:12]} is inside it", flush=True)
             return 0
-        return open_lesson(root, start, end)
+        return _open_or_hold(root, start, end)
     noted = worth.note_quiet(root, start, end, verdict, level)
     why = "; ".join(why for _, why in verdict["reasons"][:3]) or "no files changed"
     print(f"meet-your-code: no lesson at threshold {level}: {why}. Noted in {noted}", flush=True)
     return 0
+
+
+def _open_or_hold(root, start, end):
+    """Open the lesson, or hold it while a snooze runs (#9351) for the one session at the snooze's end."""
+    try:
+        held = schedule.hold(root, start, end)
+    except (OSError, ValueError) as exc:  # a lesson opened during a snooze is better than one lost
+        print(f"meet-your-code: could not read the snooze ({exc}); opening the lesson", flush=True)
+        held = False
+    if held:
+        print(f"meet-your-code: snoozed; {end[:12]} is held for the session at the snooze's end", flush=True)
+        return 0
+    return open_lesson(root, start, end)
 
 
 def _superseded(root, end):
@@ -289,18 +304,22 @@ def _superseded(root, end):
     in the background, and the earlier one finishing last must not replace the later one's lesson."""
     git_dir = _git(root, "rev-parse", "--absolute-git-dir")
     try:
-        _, latest = latest_file(git_dir).read_text().split()
+        _, latest, *_ = latest_file(git_dir).read_text().split()
     except (OSError, ValueError, TypeError):  # governance: allow-silent SF002: no readable record means no newer lesson
         return False
     return latest != end and _git(root, "merge-base", "--is-ancestor", end, latest) is not None
 
 
-def lesson_url(port, start, end):
-    """The overview address carrying the merge range; only full commit ids are accepted."""
+def lesson_url(port, start, end, review=None):
+    """The overview address carrying the merge range, and for a scheduled session (#9351) which one; only full
+    commit ids are accepted."""
     for sha in (start, end):
         if not SHA.fullmatch(sha):
             raise ValueError(f"not a commit id: {sha!r}")
-    return f"http://127.0.0.1:{port}/?{urlencode({'from': start, 'to': end})}"
+    if review not in (None, *REVIEWS):
+        raise ValueError(f"not a scheduled session: {review!r}")
+    query = {"from": start, "to": end, **({"review": review} if review else {})}
+    return f"http://127.0.0.1:{port}/?{urlencode(query)}"
 
 
 def _serving(port):
@@ -465,29 +484,30 @@ def _port_in(git_dir):
         return None
 
 
-def _record_latest(git_dir, start, end):
-    """Record start..end as the checkout's newest lesson, whole or not at all, for an open tab to pick up.
-    Each hook writes its own temporary file, so two merges' hooks never rename each other's."""
+def _record_latest(git_dir, start, end, review=None):
+    """Record start..end (and which scheduled session it is, if one) as the checkout's newest lesson, whole or not
+    at all, for an open tab to pick up. Each hook writes its own temporary file, so two never rename each other's."""
     path = latest_file(git_dir)
     part = path.with_name(f"{path.name}.{os.getpid()}.part")
-    part.write_text(f"{start} {end}\n")
+    part.write_text(" ".join([start, end, *([review] if review else [])]) + "\n")
     os.replace(part, path)
 
 
-def open_lesson(root, start, end, opener=_open_browser):
-    """Serve `root`'s overview on its port and show it on the merge range start..end. A lesson tab already open
-    for this checkout picks the range up by itself, so the browser is asked only when none is (#9347). The range
-    is recorded once the server answers with the overview as it is after the merge, so the tab redraws from that."""
+def open_lesson(root, start, end, opener=_open_browser, review=None):
+    """Serve `root`'s overview on its port and show it on the merge range start..end (a scheduled session's, for
+    `review`). A lesson tab already open for this checkout picks the range up by itself, so the browser is asked
+    only when none is (#9347). The range is recorded once the server answers with the overview as it is after the
+    merge, so the tab redraws from that."""
     try:
-        lesson_url(0, start, end)  # only full commit ids, checked before anything starts
+        lesson_url(0, start, end, review)  # only full commit ids, checked before anything starts
         root = Path(root)
         git_dir = _git(root, "rev-parse", "--absolute-git-dir")
         if git_dir is None:
             raise OSError(f"{root} is not a git repository")
         before = _port_in(git_dir)
         port = _server_port(root)
-        url = lesson_url(port, start, end)
-        _record_latest(git_dir, start, end)
+        url = lesson_url(port, start, end, review)
+        _record_latest(git_dir, start, end, review)
         # Asked after the restart, so a tab closed meanwhile counts as closed; an open tab still asks the old
         # port, so a server that had to move to another one needs a new tab.
         if port == before and _watched(git_dir):
@@ -523,19 +543,68 @@ def main(argv):
         "behaviour (default: also a new function, changed calls between parts, a new package or service, a new failure "
         "path), everything (any change to code the chart draws); tests, docs and config never do",
     )
-    actions.add_parser("off", help="remove the hook, if Meet Your Code wrote it")
-    actions.add_parser("status", help="say whether lessons are on here, by which trigger and at which threshold")
+    actions.add_parser("off", help="remove the hook, if Meet Your Code wrote it, and any scheduled review or snooze")
+    actions.add_parser("status", help="say whether lessons are on here, by which trigger and threshold, and the schedule")
+    review = actions.add_parser(
+        "review", help="a review of everything since the last one, at a set time: daily 18:00 | weekly fri 17:00 | "
+        "daily off | weekly off | off",
+        description="At the time, one lesson opens in the background on everything changed since the last review: "
+        "the commits, the small changes no lesson was opened for, the parts not yet taught, then a question. Nothing "
+        "opens when nothing changed. Daily and weekly can both be on, with the commit or merge trigger or without it. "
+        "macOS only (a launchd agent in ~/Library/LaunchAgents, removed by `review off`); a time missed while the Mac "
+        "slept is caught up once when it wakes.",
+    )
+    review.add_argument("when", nargs="+", metavar="WHEN")
+    snooze = actions.add_parser(
+        "snooze", help="hold every lesson for a while, then open one session on all of them: 5h | 90m | 1h30m | off",
+        description="I'm building for the next few hours, teach me then. `off` ends the snooze now and opens what it held.",
+    )
+    snooze.add_argument("length", metavar="LENGTH")
     shown = actions.add_parser("open", help="what the hooks run: open the range FROM..TO of ROOT if worth teaching")
     for name in ("root", "start", "end"):
         shown.add_argument(name)
+    ticked = actions.add_parser("tick", help="what the launchd agent runs: open a review or snooze session now due")
+    ticked.add_argument("root")
     args = parser.parse_args(argv)
     try:
         if args.action == "on":
             return turn_on(trigger=args.trigger, threshold=args.threshold)
         if args.action == "off":
+            if hook_path() is not None and schedule.turn_off():
+                print("meet-your-code: scheduled review and snooze removed.")
             return turn_off()
         if args.action == "status":
-            return status()
-    except OSError as exc:
+            code = status()
+            if hook_path() is not None:
+                for line in filter(None, schedule.describe().values()):
+                    print(line)
+            return code
+        if args.action == "review":
+            return _review(args.when)
+        if args.action == "snooze":
+            length = None if args.length == "off" else schedule.parse_duration(args.length)
+            schedule.set_snooze(".", length)
+            print(schedule.describe()["snooze"] or "meet-your-code: not snoozed.")
+            return 0
+        if args.action == "tick":
+            return schedule.tick(args.root)
+    except (OSError, ValueError) as exc:
         return _fail(str(exc))
     return check_and_open(args.root, args.start, args.end)
+
+
+def _review(words):
+    """`lessons review daily HH:MM | weekly DAY HH:MM | daily off | weekly off | off`."""
+    if words == ["off"]:
+        for which in schedule.REVIEWS:
+            schedule.set_review(".", which)
+    elif len(words) == 2 and words[0] in schedule.REVIEWS and words[1] == "off":
+        schedule.set_review(".", words[0])
+    elif len(words) == 2 and words[0] == "daily":
+        schedule.set_review(".", "daily", time=words[1])
+    elif len(words) == 3 and words[0] == "weekly":
+        schedule.set_review(".", "weekly", day=words[1], time=words[2])
+    else:
+        raise ValueError(f"lessons review {' '.join(words)}: use daily 18:00, weekly fri 17:00, daily off, weekly off or off")
+    print(schedule.describe()["review"] or "meet-your-code: no scheduled review.")
+    return 0

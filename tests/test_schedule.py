@@ -1,0 +1,335 @@
+"""Scheduled teaching (#9351): daily and weekly reviews, snooze, and their mix with the commit and merge triggers."""
+
+import contextlib
+import io
+import json
+import os
+import plistlib
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+from meet_your_code import lessons, schedule
+from meet_your_code.cli import main
+
+GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+COMMIT = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"]
+TEACH = {"weight": "behaviour", "reasons": [("behaviour", "new function: b in app.py")]}
+QUIET = {"weight": "code", "reasons": [("code", "wording only: app.py")]}
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def at(day, hour, minute=0):
+    """A time in December 2026 on this computer's clock (4 Dec 2026 is a Friday)."""
+    return datetime(2026, 12, day, hour, minute).astimezone()
+
+
+class ScheduleCase(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {**GIT_ENV, "MEET_YOUR_CODE_HOME": str(self.home)}))
+        self.repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        git(self.repo, "init", "-q", "-b", "main")
+        self.first = self.commit("one")
+        # launchd stays out of the tests: its calls are recorded, and the agent goes in a temporary folder.
+        self.agents = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(schedule, "agents_dir", return_value=self.agents))
+        self.launchctl = []
+
+        def launchctl(*args):
+            self.launchctl.append(args)
+            return (0, "") if args[0] != "print" or self.loaded() else (113, "not loaded")
+
+        self.enterContext(mock.patch.object(schedule, "_launchctl", side_effect=launchctl))
+        self.enterContext(mock.patch.object(schedule.sys, "platform", "darwin"))
+        self.opened = []
+
+    def loaded(self):
+        return bool(list(self.agents.glob("*.plist")))
+
+    def commit(self, message):
+        (self.repo / "app.py").write_text(f"def a():\n    return {message!r}\n")
+        git(self.repo, "add", "app.py")
+        git(self.repo, *COMMIT, "-m", message)
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def opener(self, root, start, end, review=None):
+        self.opened.append((start, end, review))
+        return 0
+
+    def tick(self, when):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(schedule.tick(self.repo, when, self.opener), 0)
+        return out.getvalue()
+
+    def plist(self):
+        (path,) = self.agents.glob("*.plist")
+        return plistlib.loads(path.read_bytes())
+
+
+class ReviewTest(ScheduleCase):
+    def test_a_daily_review_opens_once_at_its_time_on_everything_since_it_was_turned_on(self):
+        schedule.set_review(self.repo, "daily", time="18:00", at=at(4, 17))
+        second = self.commit("two")
+        third = self.commit("three")
+        self.tick(at(4, 17, 30))
+        self.assertEqual(self.opened, [], "not yet its time")
+        self.tick(at(4, 18))
+        self.assertEqual(self.opened, [(self.first, third, "daily")])
+        self.tick(at(4, 18, 1))  # launchd's RunAtLoad or a second run at the same minute
+        self.assertEqual(len(self.opened), 1, "never twice")
+        fourth = self.commit("four")
+        self.tick(at(5, 18))
+        self.assertEqual(self.opened[1], (third, fourth, "daily"), "the next one starts where the last one ended")
+        self.assertNotEqual(second, third)
+
+    def test_turned_on_after_todays_time_waits_for_tomorrow(self):
+        schedule.set_review(self.repo, "daily", time="18:00", at=at(4, 19))
+        self.commit("two")
+        self.tick(at(4, 19, 1))
+        self.assertEqual(self.opened, [])
+        self.tick(at(5, 18))
+        self.assertEqual(len(self.opened), 1)
+
+    def test_turned_back_on_it_starts_again_from_then(self):
+        schedule.set_review(self.repo, "daily", time="18:00", at=at(1, 9))
+        schedule.set_review(self.repo, "daily")
+        self.commit("two")
+        schedule.set_review(self.repo, "daily", time="18:00", at=at(4, 19))
+        self.tick(at(4, 19, 1))
+        self.assertEqual(self.opened, [], "the days it was off are not a missed review")
+
+    def test_nothing_opens_when_nothing_changed(self):
+        schedule.set_review(self.repo, "daily", time="18:00", at=at(4, 17))
+        said = self.tick(at(4, 18))
+        self.assertEqual(self.opened, [])
+        self.assertIn("nothing changed", said)
+        self.assertEqual(schedule.settings(self.repo)["last"]["at"], at(4, 18).isoformat(timespec="seconds"))
+
+    def test_a_weekly_review_opens_on_its_day_only(self):
+        schedule.set_review(self.repo, "weekly", day="friday", time="17:00", at=at(1, 9))  # a Tuesday
+        end = self.commit("two")
+        self.tick(at(3, 17))  # Thursday
+        self.assertEqual(self.opened, [])
+        self.tick(at(4, 17))  # Friday
+        self.assertEqual(self.opened, [(self.first, end, "weekly")])
+
+    def test_daily_and_weekly_due_together_open_one_weekly_session(self):
+        schedule.set_review(self.repo, "daily", time="17:00", at=at(4, 9))
+        schedule.set_review(self.repo, "weekly", day="fri", time="17:00", at=at(4, 9))
+        end = self.commit("two")
+        self.tick(at(4, 17))
+        self.assertEqual(self.opened, [(self.first, end, "weekly")])
+
+    def test_times_missed_while_asleep_open_one_review_on_wake(self):
+        schedule.set_review(self.repo, "daily", time="18:00", at=at(1, 9))
+        schedule.set_review(self.repo, "weekly", day="thu", time="12:00", at=at(1, 9))
+        end = self.commit("two")
+        # Asleep from the 1st to the morning of the 4th: three daily times and a weekly one passed with no run.
+        self.tick(at(4, 8))
+        self.tick(at(4, 8, 1))
+        self.assertEqual(self.opened, [(self.first, end, "weekly")])
+
+    def test_a_failed_open_is_not_recorded_so_the_next_run_tries_again(self):
+        schedule.set_review(self.repo, "daily", time="18:00", at=at(4, 9))
+        end = self.commit("two")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(schedule.tick(self.repo, at(4, 18), lambda *a, **k: 1), 1)
+        self.tick(at(4, 18, 5))
+        self.assertEqual(self.opened, [(self.first, end, "daily")])
+
+    def test_the_launchd_agent_has_a_calendar_entry_per_time_and_goes_when_nothing_is_scheduled(self):
+        schedule.set_review(self.repo, "daily", time="7:05", at=at(4, 9))
+        schedule.set_review(self.repo, "weekly", day="sun", time="17:00", at=at(4, 9))
+        agent = self.plist()
+        self.assertEqual(agent["StartCalendarInterval"], [{"Hour": 7, "Minute": 5}, {"Weekday": 0, "Hour": 17, "Minute": 0}])
+        self.assertEqual(agent["ProgramArguments"][-3:], ["lessons", "tick", str(self.repo)])
+        self.assertTrue(agent["RunAtLoad"])
+        self.assertEqual(agent["EnvironmentVariables"]["MEET_YOUR_CODE_HOME"], str(self.home))
+        self.assertIn("bootstrap", [call[0] for call in self.launchctl])
+        schedule.set_review(self.repo, "daily")
+        self.assertEqual(self.plist()["StartCalendarInterval"], [{"Weekday": 0, "Hour": 17, "Minute": 0}])
+        schedule.set_review(self.repo, "weekly")
+        self.assertFalse(self.loaded())
+        self.assertEqual(self.launchctl[-1][0], "bootout")
+
+    def test_bad_times_and_days_are_refused(self):
+        for which, day, when in (("daily", None, "25:00"), ("daily", None, "6pm"), ("weekly", "fr", "17:00"),
+                                 ("weekly", "fridays", "17:00"), ("weekly", None, "17:00"), ("hourly", None, "1:00")):
+            with self.subTest(which=which, day=day, when=when), self.assertRaises(ValueError):
+                schedule.set_review(self.repo, which, day=day, time=when)
+        self.assertFalse(self.loaded())
+
+
+class SnoozeTest(ScheduleCase):
+    def hook(self, start, end, verdict=TEACH):
+        """What the commit and merge hooks run, with the parser's verdict given."""
+        with (
+            mock.patch.object(lessons.worth, "classify", return_value=verdict),
+            mock.patch.object(lessons, "open_lesson", side_effect=lambda r, s, e: self.opener(r, s, e)),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(lessons.check_and_open(self.repo, start, end), 0)
+        return out.getvalue()
+
+    def test_a_snooze_holds_every_lesson_then_opens_one_session_on_all_of_them(self):
+        schedule.set_snooze(self.repo, timedelta(hours=5), at=at(4, 13, 20))
+        self.assertEqual(self.plist()["StartCalendarInterval"], [{"Month": 12, "Day": 4, "Hour": 18, "Minute": 20}])
+        second = self.commit("two")
+        with mock.patch.object(schedule, "now", return_value=at(4, 15)):
+            self.assertIn("held", self.hook(self.first, second))
+            third = self.commit("three")
+            self.hook(second, third)
+        self.assertEqual(self.opened, [])
+        self.tick(at(4, 17))
+        self.assertEqual(self.opened, [], "still snoozed")
+        self.tick(at(4, 18, 20))
+        self.assertEqual(self.opened, [(self.first, third, "snooze")])
+        self.tick(at(4, 18, 21))
+        self.assertEqual(len(self.opened), 1, "never twice")
+        self.assertIsNone(schedule.settings(self.repo)["snooze"])
+
+    def test_a_lesson_after_the_snooze_ends_opens_at_once(self):
+        schedule.set_snooze(self.repo, timedelta(minutes=1), at=datetime.now().astimezone() - timedelta(minutes=5))
+        second = self.commit("two")
+        self.hook(self.first, second)
+        self.assertEqual(self.opened, [(self.first, second, None)])
+
+    def test_a_snooze_that_held_nothing_opens_nothing(self):
+        schedule.set_snooze(self.repo, timedelta(hours=1), at=at(4, 13))
+        self.tick(at(4, 14))
+        self.assertEqual(self.opened, [])
+        self.assertIsNone(schedule.settings(self.repo)["snooze"])
+
+    def test_a_quiet_change_during_a_snooze_is_noted_not_held(self):
+        schedule.set_snooze(self.repo, timedelta(hours=1), at=datetime.now().astimezone())
+        second = self.commit("two")
+        self.hook(self.first, second, QUIET)
+        self.assertEqual(schedule.settings(self.repo)["snooze"]["held"], [])
+        self.assertEqual(schedule.quiet_counts(self.repo, self.first, second), [{"what": "1 small text edit", "count": 1}])
+
+    def test_a_review_due_at_the_snooze_end_is_the_one_session(self):
+        schedule.set_review(self.repo, "daily", time="18:00", at=at(4, 9))
+        schedule.set_snooze(self.repo, timedelta(hours=5), at=at(4, 14))
+        held = [self.commit("two"), self.commit("three")]
+        state = schedule.settings(self.repo)  # held as the hooks would have, during the snooze
+        state["snooze"]["held"] = [[self.first, held[0]], [held[0], held[1]]]
+        schedule._write(schedule._git_dir(self.repo), state)
+        self.tick(at(4, 18))
+        self.assertEqual(self.opened, [], "the review waits for the snooze")
+        self.tick(at(4, 19))
+        self.assertEqual(self.opened, [(self.first, held[1], "daily")])
+        self.tick(at(4, 19, 1))
+        self.assertEqual(len(self.opened), 1)
+
+    def test_snooze_off_opens_what_was_held_now(self):
+        schedule.set_snooze(self.repo, timedelta(hours=5), at=datetime.now().astimezone())
+        second = self.commit("two")
+        self.hook(self.first, second)
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.set_snooze(self.repo, None, opener=self.opener)
+        self.assertEqual(self.opened, [(self.first, second, "snooze")])
+        self.assertFalse(self.loaded(), "nothing left scheduled, so the agent is gone")
+
+    def test_bad_lengths_are_refused(self):
+        for text in ("", "5", "h", "5x", "1h30", "-1h"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                schedule.parse_duration(text)
+        self.assertEqual(schedule.parse_duration("1h30m"), timedelta(minutes=90))
+
+
+class QuietCountsTest(ScheduleCase):
+    def test_counts_this_repositorys_quiet_changes_in_the_range_by_kind(self):
+        second, third = self.commit("two"), self.commit("three")
+        lines = [
+            {"repo": str(self.repo), "to": second, "reasons": ["wording only: a.py", "tests only: tests/t.py"]},
+            {"repo": str(self.repo), "to": third, "reasons": ["wording only: b.py", "renamed a -> b in c.py", "new function: f in d.py"]},
+            {"repo": str(self.repo), "to": self.first, "reasons": ["wording only: before.py"]},  # before the range
+            {"repo": "/another/repo", "to": third, "reasons": ["wording only: x.py"]},
+        ]
+        (self.home / "quiet.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\nnot json\n")
+        found = [q["what"] for q in schedule.quiet_counts(self.repo, self.first, third)]
+        self.assertEqual(found, ["2 small text edits", "1 test change", "1 rename", "1 other change"])
+        self.assertEqual(schedule.quiet_counts(self.repo, third, third), [])
+
+
+class CliTest(ScheduleCase):
+    def cli(self, *argv):
+        with (
+            contextlib.chdir(self.repo),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            code = main(["lessons", *argv])
+        return code, out.getvalue() + err.getvalue()
+
+    def test_review_and_snooze_are_set_shown_and_removed_from_the_command_line(self):
+        self.assertEqual(self.cli("review", "daily", "18:00")[0], 0)
+        code, said = self.cli("review", "weekly", "fri", "17:00")
+        self.assertEqual(code, 0, said)
+        self.assertIn("daily at 18:00, weekly on fri at 17:00", said)
+        self.assertEqual(self.cli("snooze", "2h")[0], 0)
+        code, said = self.cli("status")
+        self.assertEqual(code, 0, said)
+        self.assertIn("lessons off.", said)
+        self.assertIn("review daily at 18:00, weekly on fri at 17:00", said)
+        self.assertIn("snoozed until", said)
+        self.assertEqual(self.cli("review", "weekly", "off")[0], 0)
+        self.assertEqual(self.plist()["StartCalendarInterval"][0], {"Hour": 18, "Minute": 0})
+        code, said = self.cli("off")
+        self.assertIn("scheduled review and snooze removed", said)
+        self.assertFalse(self.loaded())
+        self.assertEqual(self.cli("status"), (0, "meet-your-code: lessons off.\n"))
+
+    def test_a_bad_review_or_snooze_says_how_to_write_it(self):
+        for argv in (("review", "hourly"), ("review", "daily", "6pm"), ("snooze", "soon")):
+            with self.subTest(argv=argv):
+                code, said = self.cli(*argv)
+                self.assertEqual(code, 1)
+                self.assertIn("use", said)
+
+    def test_the_url_and_latest_record_carry_the_session_kind(self):
+        a, b = "a" * 40, "b" * 40
+        self.assertEqual(lessons.lesson_url(1, a, b, "daily"), f"http://127.0.0.1:1/?from={a}&to={b}&review=daily")
+        with self.assertRaises(ValueError):
+            lessons.lesson_url(1, a, b, "<b>")
+        lessons._record_latest(self.repo / ".git", a, b, "weekly")
+        self.assertEqual(lessons.latest_file(self.repo / ".git").read_text(), f"{a} {b} weekly\n")
+
+
+class CommitTriggerSnoozeTest(ScheduleCase):
+    """The real post-commit hook, run by git, while snoozed: it holds the lesson instead of opening it."""
+
+    def test_the_commit_hook_holds_while_snoozed(self):
+        stub = (
+            "import sys; from meet_your_code import lessons; "
+            "lessons._server_port = lambda root: 9123; sys.exit(lessons.main(sys.argv[2:]))"
+        )
+        with (
+            contextlib.chdir(self.repo),
+            mock.patch.object(lessons, "command", return_value=[sys.executable, "-c", stub]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(main(["lessons", "on", "--trigger", "commit"]), 0)
+        schedule.set_snooze(self.repo, timedelta(hours=1))
+        log = self.repo / ".git" / "meet-your-code-lessons.log"
+        (self.repo / "app.py").write_text("def a():\n    return 1\n\ndef b():\n    return 2\n")
+        git(self.repo, "add", "app.py")
+        git(self.repo, *COMMIT, "-m", "two")
+        deadline = time.monotonic() + 20
+        while not (log.exists() and log.read_text().endswith("\n")) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn("snoozed;", log.read_text())
+        self.assertEqual(schedule.settings(self.repo)["snooze"]["held"], [[self.first, git(self.repo, "rev-parse", "HEAD")]])
+
+
+if __name__ == "__main__":
+    unittest.main()

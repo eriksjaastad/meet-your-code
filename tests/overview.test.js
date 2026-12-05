@@ -1534,12 +1534,16 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
       await page.goto(`${await address}?from=${from}&to=${to}`);
       const merge = page.locator(".ov-changes");
       await merge.waitFor();
-      // The merge's one question: skipped at phone width, then read back from the log at laptop width.
+      // The merge's one question: answered at phone width (coached offline), then read back from the log at laptop width.
       const asked = merge.locator(".ov-merge-question");
       assert.equal(await asked.locator(".ov-merge-q").innerText(), "“What is a for?”");
-      if (width === 375) await asked.locator('[data-action="merge-skip"]').click();
+      if (width === 375) {
+        await asked.locator("textarea").fill("a returns three when run");
+        await asked.locator('[data-action="merge-answer"]').click();
+        await asked.locator(".ov-check").waitFor();
+      }
       await asked.locator(".ov-merge-outcome").waitFor();
-      assert.ok((await asked.locator(".ov-merge-outcome").innerText()).startsWith("Skipped"));
+      assert.ok((await asked.locator(".ov-merge-outcome").innerText()).startsWith("Answered"));
       assert.equal(await asked.locator("textarea").count(), 0);
       assert.deepEqual(await merge.locator(".ov-changes-commits li").allInnerTexts(), ["feat: Return three from a"]);
       assert.deepEqual(await merge.locator('[data-action="open-changed"]').evaluateAll((els) => els.map((e) => e.dataset.name)), ["a"]);
@@ -1565,7 +1569,8 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
       await page.close();
     }
     const lines = readFileSync(join(home, "learning-log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-    assert.deepEqual(lines.map((l) => [l.outcome, l.from, l.to, l.question_id]), [["skipped", from, to, "component:python:a"]], "one skip, one line");
+    assert.deepEqual(lines.map((l) => [l.outcome, l.from, l.to, l.question_id, l.answer]), [["answered", from, to, "component:python:a", "a returns three when run"]], "one answer, one line");
+    assert.equal(typeof lines[0].coaching.missed, "number");
   } finally {
     run.kill();
     await browser?.close();

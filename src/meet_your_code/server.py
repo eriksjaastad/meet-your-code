@@ -288,7 +288,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # How insistent the tab is about it, and what it says (#9356), read at each ask so a change applies at once.
             told = insist.read(self.server.settings_dir)
             shown = {**told, "words": insist.WORDINGS[told["wording"]],
-                     "reminder": insist.reminder(self.server.lesson_dir)}
+                     "reminder": insist.waiting(self.server.lesson_dir, self.server.settings_dir)}
         except OSError as exc:
             return self._write_json(500, {"error": f"could not note this tab or read its settings: {exc}"})
         return self._write_json(200, {"from": start, "to": end, **shown})
@@ -329,7 +329,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if data is None:
             return
         try:
-            ended = insist.dismiss(self.server.lesson_dir, data.get("from"), data.get("to"), data.get("action"))
+            ended = insist.dismiss(self.server.git["root"], self.server.lesson_dir, data.get("from"), data.get("to"),
+                                   data.get("action"), lessons.saved_threshold(self.server.settings_dir))
         except ValueError as exc:
             return self._write_json(400, {"error": str(exc)})
         except OSError as exc:

@@ -29,9 +29,19 @@ class RepoCase(unittest.TestCase):
         self.repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gitconfig"
         config.write_text("")  # this machine's own git config (a global core.hooksPath, say) stays out
-        self.enterContext(mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1"}))
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))  # where quiet.jsonl goes
+        self.enterContext(mock.patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1", "MEET_YOUR_CODE_HOME": str(self.home),
+        }))
+        self.config = config
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
         self.git_dir = self.repo / ".git"
+
+    def queued(self):
+        """The (from, to, reasons) lines quiet.jsonl holds for the day's review."""
+        file = self.home / "quiet.jsonl"
+        lines = file.read_text().splitlines() if file.exists() else []
+        return [(e["from"], e["to"], e["reasons"]) for e in map(json.loads, lines)]
 
     def on(self, **asked):
         code, said = quiet(lessons.turn_on, self.repo, **asked)
@@ -116,6 +126,36 @@ class PresetCliTest(RepoCase):
         found = lessons.settings(self.repo)
         self.assertEqual((found["on"], found["preset"], found["reminder"]), (False, None, None))
 
+    def test_lowering_insistence_ends_a_kept_reminder_and_a_wording_change_keeps_it(self):
+        self.on(preset="as-it-happens")
+        insist.remind(self.git_dir, A, B)
+        self.on(wording="new")
+        self.assertEqual(lessons.settings(self.repo)["reminder"], {"from": A, "to": B})
+        self.on(insistence="background")
+        self.assertIsNone(lessons.settings(self.repo)["reminder"])
+        self.assertIsNone(insist.reminder(self.git_dir))
+
+    def test_a_reminder_in_another_worktree_is_quiet_once_insistence_is_lowered(self):
+        other = self.git_dir / "worktrees" / "other"
+        other.mkdir(parents=True)
+        self.on(preset="as-it-happens")
+        insist.remind(other, A, B)
+        self.assertEqual(insist.waiting(other, self.git_dir), {"from": A, "to": B})
+        self.on(preset="study-session")
+        self.assertIsNone(insist.waiting(other, self.git_dir))
+        quiet(lessons.turn_off, self.repo)
+        self.assertIsNone(insist.waiting(other, self.git_dir))
+
+    def test_settings_say_when_git_would_not_run_the_hook(self):
+        self.on(preset="finished-features")
+        self.assertIsNone(lessons.settings(self.repo)["problem"])
+        shared = Path(self.enterContext(tempfile.TemporaryDirectory()))  # a global hooks folder with no dispatcher
+        self.config.write_text(f"[core]\n\thooksPath = {shared}\n")
+        self.assertIn("core.hooksPath", lessons.settings(self.repo)["problem"])
+        (self.git_dir / "hooks" / "post-merge").chmod(0o644)
+        self.config.write_text("")
+        self.assertIn("not executable", lessons.settings(self.repo)["problem"])
+
     def test_a_refusal_saves_nothing(self):
         self.on(preset="study-session")
         (self.git_dir / "hooks" / "post-commit").write_text("#!/bin/sh\necho mine\n")
@@ -139,12 +179,15 @@ class InsistenceTest(RepoCase):
         self.assertEqual(code, 0, said)
         return opened, said
 
-    def test_quiet_never_opens_a_tab(self):
+    def test_quiet_never_opens_a_tab_and_queues_the_lesson_for_the_review(self):
         opened, said = self.open("quiet")
         self.assertEqual(opened, [])
         self.assertIn(f"lessons are quiet here, so no tab opens; the lesson waits at http://127.0.0.1:9000/?from={A}", said)
         self.assertEqual((self.git_dir / "meet-your-code-lessons.latest").read_text(), f"{A} {B}\n")  # an open tab marks it
         self.assertIsNone(insist.reminder(self.git_dir))
+        self.assertEqual(self.queued(), [(A, B, [insist.QUIETED])])
+        self.open("quiet", tab_open=True, start=B, end=C)
+        self.assertEqual(len(self.queued()), 1, "a lesson an open tab shows is not queued")
 
     def test_background_opens_a_tab_without_a_reminder(self):
         opened, _ = self.open("background")
@@ -156,19 +199,20 @@ class InsistenceTest(RepoCase):
         self.assertEqual(len(opened), 1)
         self.assertEqual(insist.reminder(self.git_dir), {"from": A, "to": B})
         self.assertEqual(insist.reminder(self.git_dir), {"from": A, "to": B}, "reading it does not end it")
-        self.assertFalse(insist.dismiss(self.git_dir, B, C, "seen"), "a click for another lesson leaves it")
+        dismiss = lambda start, end, action: insist.dismiss(self.repo, self.git_dir, start, end, action, "behaviour")  # noqa: E731
+        self.assertFalse(dismiss(B, C, "seen"), "a click for another lesson leaves it")
         self.assertEqual(insist.reminder(self.git_dir), {"from": A, "to": B})
-        self.assertTrue(insist.dismiss(self.git_dir, A, B, "seen"))
+        self.assertTrue(dismiss(A, B, "seen"))
         self.assertIsNone(insist.reminder(self.git_dir))
+        self.assertEqual(self.queued(), [], "an opened lesson is not queued")
 
         self.open("reminder", tab_open=True, start=B, end=C)
         self.assertEqual(insist.reminder(self.git_dir), {"from": B, "to": C}, "an open tab gets the reminder too")
-        with mock.patch.object(insist, "snooze") as snooze:
-            self.assertTrue(insist.dismiss(self.git_dir, B, C, "later"))
-        snooze.assert_called_once_with(self.git_dir, B, C)
+        self.assertTrue(dismiss(B, C, "later"))
         self.assertIsNone(insist.reminder(self.git_dir))
+        self.assertEqual(self.queued(), [(B, C, [insist.SNOOZED])], "a snoozed lesson waits for the review")
         with self.assertRaises(ValueError):
-            insist.dismiss(self.git_dir, B, C, "never")
+            dismiss(B, C, "never")
 
     def test_a_newer_lesson_replaces_the_reminder_and_status_names_it(self):
         self.open("reminder")

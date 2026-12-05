@@ -2296,6 +2296,13 @@ test("watchLatest hands every answer to onAnswer, a new range or not", async () 
   assert.deepEqual(told, ["quiet", "reminder"]);
 });
 
+test("on the plain overview watchLatest takes the newest lesson so far as on show and follows only newer ones", async () => {
+  const { seen } = await watched(null, [{ from: "a", to: "b" }, { from: "a", to: "b" }, { from: "b", to: "c" }, { status: 404 }]);
+  assert.deepEqual(seen, ["b..c"]);
+  const fresh = await watched(null, [{ from: null, to: null }, { from: "a", to: "b" }, { status: 404 }]);
+  assert.deepEqual(fresh.seen, ["a..b"], "a folder with no lesson yet follows its first");
+});
+
 test("the reminder shows its words with Show me and Later only while one waits", () => {
   assert.equal(renderReminder({ words: QUESTION, reminder: null }), "");
   assert.equal(renderReminder(undefined), "");
@@ -2337,6 +2344,7 @@ test("the settings panel shows the presets, marks the one in force, and says whe
   assert.ok(renderSettings(sampleSettings(), { pending: true }).includes(" disabled"));
   assert.ok(renderSettings(sampleSettings(), { error: "post-commit <exists>" }).includes("post-commit &lt;exists&gt;"));
   assert.ok(renderSettings({ error: "boom" }).includes("Could not read the lesson settings: boom"));
+  assert.ok(renderSettings(sampleSettings({ problem: "post-merge is not executable" })).includes("Lessons are set, but git will not run them: post-merge is not executable"));
   assert.equal(renderSettings(undefined), "");
 });
 
@@ -2359,9 +2367,9 @@ test("mountSettings shows nothing without settings, sends a choice, redraws with
   assert.ok(root.innerHTML.includes("Now: Study session."), "a refusal keeps what was in force");
 });
 
-// #9356 in a real browser: a preset picked on the page changes what the next lesson does. Study session: an open tab
-// is only marked and, closed, no tab opens. Then a reminder with the question: it stays when the tab is looked at and
-// after a reload, until Show me.
+// #9356 in a real browser: a preset picked on the page changes what the next lesson does. Study session, picked on the
+// plain overview: that tab is only marked and, closed, no tab opens. Then a reminder with the question: it stays when
+// the tab is looked at and after a reload, until Show me, which opens its lesson from a detail view.
 test("a preset chosen on the page changes how the next lesson reaches you", { timeout: 180_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "myc-insist-"));
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
@@ -2392,8 +2400,8 @@ test("a preset chosen on the page changes how the next lesson reaches you", { ti
     const page = await browser.newPage();
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
-    await page.goto(url);
-    await page.locator(".ov-changes-commits li").first().waitFor({ timeout: 15_000 });
+    await page.goto(new URL("/", url).href); // the plain overview, first use
+    await page.locator('[data-tab="group:scripts"]').waitFor({ timeout: 15_000 });
     const settings = page.locator(".ov-settings");
     await settings.getByText("Lessons are off in this folder.").waitFor({ timeout: 10_000 });
     const title = await page.title();
@@ -2412,6 +2420,7 @@ test("a preset chosen on the page changes how the next lesson reaches you", { ti
     await page.waitForResponse((r) => r.url().endsWith("/latest.json"), { timeout: 10_000 });
     assert.match(open(shas[2], commit(3)), /the open lesson tab shows/);
     await page.waitForFunction((t) => document.title === `(1 new) ${t}`, title, { timeout: 30_000 });
+    await page.locator(".ov-changes-commits li", { hasText: "feat: Step 3" }).waitFor({ timeout: 5_000 });
     assert.equal(await page.locator(".ov-reminder").count(), 0, "no reminder at quiet");
     await page.goto("about:blank"); // the tab closes
     const polled = join(dir, ".git", "meet-your-code-lessons.polled");
@@ -2440,8 +2449,12 @@ test("a preset chosen on the page changes how the next lesson reaches you", { ti
     assert.match(await page.title(), /^\(1\) What's the code/);
     await page.reload();
     await reminder.getByText(QUESTION).waitFor({ timeout: 15_000 });
+    await page.locator('[data-tab="group:scripts"]').click(); // away from the lesson, into a detail view
+    await page.locator('[data-action="back"]').first().waitFor();
+    assert.equal(await page.locator(".ov-changes").count(), 0);
     await reminder.getByRole("button", { name: "Show me" }).click();
-    await page.waitForFunction(() => !document.querySelector(".ov-reminder"), null, { timeout: 5_000 });
+    await page.waitForFunction(() => !document.querySelector(".ov-reminder"), null, { timeout: 10_000 });
+    await page.locator(".ov-changes-commits li", { hasText: "feat: Step 5" }).waitFor({ timeout: 5_000 });
     assert.equal(await page.title(), title);
     assert.throws(() => statSync(join(dir, ".git", "meet-your-code-lessons.reminder")), "the reminder ended on the server too");
     assert.deepEqual(errors, []);

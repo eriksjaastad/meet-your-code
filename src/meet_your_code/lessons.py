@@ -169,6 +169,8 @@ def install(cwd, values):
     _state(git_dir, "trigger").write_text(f"{trigger}\n")
     _state(git_dir, "threshold").write_text(f"{values['threshold']}\n")
     insist.save(git_dir, values)
+    if values["insistence"] != "reminder":  # a reminder kept from before ends with the insistence that kept it
+        insist.end_reminder(_git(cwd, "rev-parse", "--absolute-git-dir"))
     after = "each merge here (git pull included)" if trigger == "merge" else "each commit here"
     said = (f"lessons on, {describe(values)}. After {after}, a change worth teaching gets a lesson: "
             f"{insist.INSISTENCE[values['insistence']].lower()}. Hook: {path}")
@@ -187,13 +189,15 @@ def describe(values):
 
 def settings(cwd="."):
     """Every setting in force here, whether lessons are on (`on`), the preset they match (None: off, or a custom mix),
-    and the reminder waiting in this checkout. The trigger is None while lessons are off."""
+    the reminder waiting in this checkout, and why git would not run the hook (`problem`, None when it would).
+    The trigger is None while lessons are off."""
     git_dir = _common_dir(cwd)
     trigger = _saved_trigger(cwd, git_dir)
     on = trigger in TRIGGERS
     found = {"on": on, "trigger": trigger if on else None, "threshold": saved_threshold(git_dir), **insist.read(git_dir)}
     found["preset"] = insist.preset_of(found) if on else None
-    found["reminder"] = insist.reminder(_git(cwd, "rev-parse", "--absolute-git-dir"))
+    found["reminder"] = insist.waiting(_git(cwd, "rev-parse", "--absolute-git-dir"), git_dir)
+    found["problem"] = _hook_problem(cwd, hook_path(cwd, TRIGGERS[trigger])) if on else None
     return found
 
 
@@ -333,7 +337,7 @@ def check_and_open(root, start, end):
         if _superseded(root, end):
             print(f"meet-your-code: a newer lesson is already open; {end[:12]} is inside it", flush=True)
             return 0
-        return open_lesson(root, start, end)
+        return open_lesson(root, start, end, verdict=verdict)
     noted = worth.note_quiet(root, start, end, verdict, level)
     why = "; ".join(why for _, why in verdict["reasons"][:3]) or "no files changed"
     print(f"meet-your-code: no lesson at threshold {level}: {why}. Noted in {noted}", flush=True)
@@ -530,10 +534,11 @@ def _record_latest(git_dir, start, end):
     os.replace(part, path)
 
 
-def open_lesson(root, start, end, opener=_open_browser):
+def open_lesson(root, start, end, opener=_open_browser, verdict=None):
     """Serve `root`'s overview on its port and show it on the merge range start..end. A lesson tab already open
     for this checkout picks the range up by itself, so the browser is asked only when none is (#9347), and never at
-    insistence quiet (#9356); at insistence reminder the lesson also keeps a reminder until it is opened or snoozed.
+    insistence quiet (#9356), where a lesson no tab shows goes in quiet.jsonl for the day's review with the parser's
+    `verdict`; at insistence reminder the lesson also keeps a reminder until it is opened or snoozed.
     The range is recorded once the server answers with the overview as it is after the merge, so the tab redraws
     from that."""
     try:
@@ -542,7 +547,8 @@ def open_lesson(root, start, end, opener=_open_browser):
         git_dir = _git(root, "rev-parse", "--absolute-git-dir")
         if git_dir is None:
             raise OSError(f"{root} is not a git repository")
-        insistence = insist.read(_common_dir(root))["insistence"]
+        settings_dir = _common_dir(root)
+        insistence = insist.read(settings_dir)["insistence"]
         before = _port_in(git_dir)
         port = _server_port(root)
         url = lesson_url(port, start, end)
@@ -554,7 +560,11 @@ def open_lesson(root, start, end, opener=_open_browser):
         if port == before and _watched(git_dir):
             print(f"meet-your-code: the open lesson tab shows {url} by itself", flush=True)
         elif insistence == "quiet":
-            print(f"meet-your-code: lessons are quiet here, so no tab opens; the lesson waits at {url}", flush=True)
+            verdict = verdict or {"weight": "", "reasons": []}
+            waits = {**verdict, "reasons": [("", insist.QUIETED), *verdict["reasons"]]}
+            noted = worth.note_quiet(root, start, end, waits, saved_threshold(settings_dir))
+            print(f"meet-your-code: lessons are quiet here, so no tab opens; the lesson waits at {url} and in {noted}",
+                  flush=True)
         else:
             opener(url)
     except (OSError, ValueError) as exc:

@@ -6,6 +6,8 @@ Settings live in the repository's .git folder beside the trigger and threshold `
 import os
 from pathlib import Path
 
+from meet_your_code import worth
+
 # How a lesson worth teaching reaches you, least insistent first.
 INSISTENCE = {
     "quiet": "Only mark the tab",  # an open lesson tab counts it in its title and favicon; no tab ever opens
@@ -83,7 +85,7 @@ def forget(git_dir, checkout_dir):
     """Remove the saved settings, as `lessons off` removes the trigger and threshold, and the checkout's reminder."""
     for name in SAVED:
         state_file(git_dir, name).unlink(missing_ok=True)  # governance: allow-delete DS001: our own saved settings, which lessons on writes
-    state_file(checkout_dir, "reminder").unlink(missing_ok=True)  # governance: allow-delete DS001: our own reminder, which remind writes
+    end_reminder(checkout_dir)
 
 
 def resolve(asked, saved):
@@ -126,22 +128,38 @@ def reminder(git_dir):
     return {"from": start, "to": end}
 
 
-def dismiss(git_dir, start, end, action):
+def waiting(git_dir, settings_dir):
+    """The reminder that waits in the checkout at `git_dir`, while the insistence saved in `settings_dir` is still
+    reminder: lowering it (or `lessons off`, from any worktree) quiets a reminder kept from before."""
+    return reminder(git_dir) if read(settings_dir)["insistence"] == "reminder" else None
+
+
+def end_reminder(git_dir):
+    """Remove the checkout's reminder, whatever lesson it was for."""
+    state_file(git_dir, "reminder").unlink(missing_ok=True)  # governance: allow-delete DS001: our own reminder, which remind writes
+
+
+def dismiss(root, git_dir, start, end, action, threshold):
     """End the reminder for start..end because it was opened ("seen") or snoozed ("later"). A newer lesson's reminder
     stays, so a click on a page that had not caught up yet never clears it. Whether one was ended."""
     if action not in ("seen", "later"):
         raise ValueError(f"unknown action {action!r}")
     if reminder(git_dir) != {"from": start, "to": end}:
         return False
-    state_file(git_dir, "reminder").unlink(missing_ok=True)  # governance: allow-delete DS001: our own reminder, which remind writes
+    end_reminder(git_dir)
     if action == "later":
-        snooze(git_dir, start, end)
+        snooze(root, start, end, threshold)
     return True
 
 
-def snooze(git_dir, start, end):
-    """HOOK for #9351: when its "teach me in N hours" merges, a snoozed reminder is handed to it here to come back
-    later. Until then "Later" ends the reminder now; the lesson stays in its tab and in the day's quiet changes."""
+SNOOZED = "snoozed: Later on its reminder"
+QUIETED = "waiting: lessons are quiet here, so no tab opened"
+
+
+def snooze(root, start, end, threshold):
+    """Put a snoozed lesson in quiet.jsonl, the queue the day's review reads, so it is not lost.
+    HOOK for #9351: when its "teach me in N hours" merges, hand the lesson to it here to come back at a set time."""
+    worth.note_quiet(root, start, end, {"weight": "", "reasons": [("", SNOOZED)]}, threshold)
 
 
 def _write(path, word):

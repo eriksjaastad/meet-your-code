@@ -30,14 +30,15 @@ GIT_SECONDS = 10
 HOOK_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR")
 
 
-def _run(root, *args):
-    """git's finished process in `root` (never a shell, time-limited, messages in English), or a PlanError."""
+def _run(root, *args, stdin=None):
+    """git's finished process in `root` (never a shell, time-limited, messages in English), or a PlanError.
+    `stdin` is text for git to read."""
     env = {k: v for k, v in os.environ.items() if k not in HOOK_ENV}
     env["LC_ALL"] = "C"  # "not a git repository" is read below
     try:
         return subprocess.run(
             ["git", *args], cwd=root, capture_output=True, encoding="utf-8", errors="replace",
-            timeout=GIT_SECONDS, env=env,
+            timeout=GIT_SECONDS, env=env, input=stdin,
         )
     except subprocess.TimeoutExpired:
         raise PlanError(f"git {args[0]} did not answer in {GIT_SECONDS} s") from None

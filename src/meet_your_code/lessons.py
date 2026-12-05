@@ -1,4 +1,5 @@
-"""`meet-your-code lessons on|off`: a git post-merge hook that opens the project's overview after each merge (D-036)."""
+"""`meet-your-code lessons on|off|status`: open the project's overview after each merge (a git post-merge hook,
+D-036) or after saved code edits (a watcher, #9348)."""
 
 import argparse
 import contextlib
@@ -74,11 +75,26 @@ def command():
     return [uv, "run", "--project", str(source), "meet-your-code"]
 
 
-def turn_on(cwd="."):
-    """Write our post-merge hook, replacing an earlier one of ours; never one written by someone else."""
+def _ours(path):
+    """Whether `path` is a hook we wrote (a link is never ours: its target may be shared)."""
+    return not path.is_symlink() and path.exists() and MARKER in path.read_text(errors="replace")
+
+
+def turn_on(cwd=".", trigger="merge"):
+    """Turn lessons on with one trigger, saved in .git: `merge` writes our post-merge hook (replacing an earlier one
+    of ours, never one written by someone else); `local` removes our hook and starts the watcher instead."""
     path = hook_path(cwd)
     if path is None:
         return _fail("lessons on runs inside a git repository.")
+    git_dir = _common_dir(cwd)
+    _stop_watcher(git_dir)
+    if trigger == "local":
+        if _ours(path):  # a pull changes saved files too: the watcher teaches it, so the hook would teach it twice
+            path.unlink()  # governance: allow-delete DS001: removes only a hook carrying our marker, which lessons on wrote and can rewrite
+        _state(git_dir, "trigger").write_text("local\n")
+        pid = _start_watcher(Path(cwd).resolve(), git_dir)
+        print(f"meet-your-code: lessons on, trigger local. Saved code edits here open a lesson. Watcher: process {pid}")
+        return 0
     line = " ".join(shlex.quote(part) for part in command())
     if path.is_symlink() or path.exists() and MARKER not in path.read_text(errors="replace"):
         return _fail(
@@ -89,6 +105,7 @@ def turn_on(cwd="."):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(HOOK.format(marker=MARKER, command=line))
     path.chmod(0o755)
+    _state(git_dir, "trigger").write_text("merge\n")
     shared = _shared_hooks(cwd)
     runner = Path(shared or ".").expanduser() / "post-merge"
     if shared and DISPATCH not in (runner.read_text(errors="replace") if runner.is_file() else ""):
@@ -98,22 +115,140 @@ def turn_on(cwd="."):
             '  ' + DISPATCH + "\n"
             "Then run `meet-your-code lessons on` again to check."
         )
-    print(f"meet-your-code: lessons on. After each merge here the overview opens. Hook: {path}")
+    print(f"meet-your-code: lessons on, trigger merge. After each merge here the overview opens. Hook: {path}")
     return 0
 
 
 def turn_off(cwd="."):
-    """Remove our post-merge hook; a hook someone else wrote is left in place and named."""
+    """Stop the watcher and remove our post-merge hook; a hook someone else wrote is left in place and named."""
     path = hook_path(cwd)
     if path is None:
         return _fail("lessons off runs inside a git repository.")
+    git_dir = _common_dir(cwd)
+    watcher = _stop_watcher(git_dir)
+    _state(git_dir, "trigger").unlink(missing_ok=True)  # governance: allow-delete DS001: our own saved setting, which lessons on writes
+    if watcher:
+        print(f"meet-your-code: stopped the watcher (process {watcher}).")
     if not path.exists() and not path.is_symlink():
-        print("meet-your-code: lessons were already off.")
+        print("meet-your-code: lessons off." if watcher else "meet-your-code: lessons were already off.")
         return 0
-    if path.is_symlink() or MARKER not in path.read_text(errors="replace"):
+    if not _ours(path):
         return _fail(f"{path} was not written by Meet Your Code, so it was left alone.")
     path.unlink()  # governance: allow-delete DS001: removes only a hook carrying our marker, which lessons on wrote and can rewrite
     print(f"meet-your-code: lessons off. Removed {path}")
+    return 0
+
+
+def status(cwd="."):
+    """Say whether lessons are on here and by which trigger; exit 1 when the saved trigger is not running."""
+    path = hook_path(cwd)
+    if path is None:
+        return _fail("lessons status runs inside a git repository.")
+    git_dir = _common_dir(cwd)
+    saved = _state(git_dir, "trigger")
+    # A hook written before triggers were saved is the merge trigger.
+    trigger = saved.read_text().strip() if saved.exists() else "merge" if _ours(path) else None
+    if trigger == "local":
+        pid = _watcher(git_dir)
+        if pid is None:
+            return _fail("lessons on, trigger local, but the watcher is not running (stopped, or the computer "
+                         "restarted). Run `meet-your-code lessons on --trigger local` to start it again.")
+        print(f"meet-your-code: lessons on, trigger local. Watcher: process {pid}")
+        return 0
+    if trigger == "merge":
+        if not _ours(path):
+            return _fail(f"lessons on, trigger merge, but our hook is missing from {path}. Run `meet-your-code lessons on`.")
+        print(f"meet-your-code: lessons on, trigger merge. Hook: {path}")
+        return 0
+    print("meet-your-code: lessons off.")
+    return 0
+
+
+def _common_dir(cwd):
+    """The repository's own .git folder, shared by its worktrees as the post-merge hook is, so the trigger saved
+    there is the one in force from any of them."""
+    return Path(_git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+
+
+def _state(git_dir, name):
+    """One of the files in .git where lessons keep this repository's state."""
+    return Path(git_dir) / f"meet-your-code-lessons.{name}"
+
+
+def _watcher_argv(root):
+    """The watcher's command line: `lessons watch ROOT`, which only `lessons on --trigger local` starts."""
+    return [sys.executable, "-m", "meet_your_code", "lessons", "watch", str(root)]
+
+
+def _watcher(git_dir):
+    """The pid of the watcher running for this repository, or None. A running watcher holds a lock on its pid
+    file, so a pid left by one that died (or reused by another program) is never taken for it."""
+    lock = _state(git_dir, "watcher")
+    if not lock.exists():
+        return None
+    with open(lock) as held:
+        try:
+            fcntl.flock(held, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:  # governance: allow-silent SF002: held means a watcher runs; its pid is the answer
+            pid = lock.read_text().strip()
+            return int(pid) if pid else None  # empty only in the instant a starting watcher writes its pid
+        return None
+
+
+def _stop_watcher(git_dir):
+    """Stop this repository's watcher, if one runs; its pid, or None."""
+    pid = _watcher(git_dir)
+    if pid is not None:
+        with contextlib.suppress(ProcessLookupError):  # it stopped by itself: nothing to stop
+            os.kill(pid, signal.SIGTERM)
+        _wait(lambda: _watcher(git_dir) is None, f"the watcher (process {pid}) did not stop", 10)
+    return pid
+
+
+def _start_watcher(root, git_dir):
+    """Start the watcher detached, so it outlives this command; its pid once it holds its lock."""
+    with open(_state(git_dir, "watch.log"), "w") as log:
+        child = subprocess.Popen(
+            _watcher_argv(root), stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+        )
+
+    def ready():
+        if child.poll() is not None:
+            raise OSError(f"the watcher stopped (exit {child.returncode}); see {log.name}")
+        return _watcher(git_dir) == child.pid
+
+    _wait(ready, "the watcher did not start in 10 s", 10)
+    return child.pid
+
+
+def watch(root):
+    """What the watcher runs: hold the lock, then open a lesson after each settled burst of code edits, on the
+    range from the commit last taught here to the working tree (/changes.json says the edits are uncommitted)."""
+    from meet_your_code import saves  # here, so the merge hook's `lessons open` does not load the watcher
+
+    root = Path(root).resolve()
+    git_dir = _common_dir(root)
+    with open(_state(git_dir, "watcher"), "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _fail(f"a watcher already runs for {root}")
+        lock.truncate(0)
+        lock.write(str(os.getpid()))
+        lock.flush()
+        taught = _state(git_dir, "taught")
+
+        def teach():
+            head = _git(root, "rev-parse", "-q", "--verify", "HEAD^{commit}")
+            if head is None:  # no commit yet: no range to teach
+                return
+            start = taught.read_text().strip() if taught.exists() else head
+            if not SHA.fullmatch(start) or _git(root, "cat-file", "-e", f"{start}^{{commit}}") is None:
+                start = head  # the last-taught commit is gone (history rewritten): teach from here
+            if open_lesson(root, start, head) == 0:
+                taught.write_text(head)
+
+        saves.run(root, teach)
     return 0
 
 
@@ -262,23 +397,34 @@ def _fail(message):
 
 
 def main(argv):
-    """`meet-your-code lessons on|off` in a git repository; `open` is what the hook runs."""
+    """`meet-your-code lessons on|off|status` in a git repository; `open` is what the hook runs, `watch` the watcher."""
     parser = argparse.ArgumentParser(
         "meet-your-code lessons",
-        description="Open a lesson on the changes after every merge in this git repository (a post-merge hook).",
+        description="Open a lesson on the changes in this git repository after every merge, or after saved code edits.",
     )
     actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("on", help="install the post-merge hook in this repository")
-    actions.add_parser("off", help="remove the hook, if Meet Your Code wrote it")
+    on = actions.add_parser("on", help="turn lessons on in this repository, with one trigger")
+    on.add_argument(
+        "--trigger", choices=("merge", "local"), default="merge",
+        help="merge (default): after a merge reaches this checkout (git pull included), by a post-merge hook; "
+        "local: after saved code edits here, uncommitted ones included, by a watcher running in the background",
+    )
+    actions.add_parser("off", help="stop the watcher and remove the hook, if Meet Your Code wrote it")
+    actions.add_parser("status", help="say whether lessons are on here, and by which trigger")
+    actions.add_parser("watch", help="what --trigger local starts: watch ROOT and open a lesson after code edits").add_argument("root")
     shown = actions.add_parser("open", help="what the hook runs: serve ROOT and open the range FROM..TO")
     for name in ("root", "start", "end"):
         shown.add_argument(name)
     args = parser.parse_args(argv)
     try:
         if args.action == "on":
-            return turn_on()
+            return turn_on(trigger=args.trigger)
         if args.action == "off":
             return turn_off()
+        if args.action == "status":
+            return status()
+        if args.action == "watch":
+            return watch(args.root)
     except OSError as exc:
         return _fail(str(exc))
     return open_lesson(args.root, args.start, args.end)

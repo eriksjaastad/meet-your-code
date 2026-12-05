@@ -21,7 +21,9 @@ missing or cannot be drawn, the page says why, and the chart comes back when
 the file is fixed. Stop with Ctrl-C.
 
 `meet-your-code lessons on`, run in a git repository, opens its overview by
-itself after every merge there (git pull included); `lessons off` stops it.
+itself after every merge there (git pull included); `lessons on --trigger local`
+opens it after saved code edits instead; `lessons status` says which is on, and
+`lessons off` stops it.
 
 The plan is ELK JSON (eclipse.org/elk, "JSON format"): boxes inside boxes, and
 arrows between them. A box shows its first label; a second label, if any, is

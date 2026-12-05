@@ -2136,26 +2136,38 @@ function followLessons(root, shown) {
     unseen = 0;
     mark();
   });
-  // Draw the lesson on `range` in place of whatever this tab shows; resolves to whether it drew whole.
-  const show = async (range) => {
-    const search = `?${new URLSearchParams({ from: range.from, to: range.to })}`;
-    history.replaceState(history.state, "", search);
-    const drawn = await boot(root, search);
-    root = drawn.root;
-    return drawn.ok;
+  // Draw the lesson on `range` in place of whatever this tab shows; resolves to whether it drew whole on the page.
+  // Draws run one after another, so a poll's redraw and Show me never both replace the same root.
+  let drawing = Promise.resolve();
+  const show = (range) => {
+    const run = drawing.then(async () => {
+      const search = `?${new URLSearchParams({ from: range.from, to: range.to })}`;
+      history.replaceState(history.state, "", search);
+      const drawn = await boot(root, search);
+      root = drawn.root;
+      return drawn.ok && root.isConnected !== false;
+    });
+    drawing = run.catch(() => false);
+    return run;
   };
   // "Show me" draws the reminder's own lesson first, from any view, and ends the reminder only once it is drawn.
+  let answering = false; // a second click while the first is in flight is dropped
   banner?.addEventListener("click", async (event) => {
     const action = event.target?.closest?.("[data-action]")?.getAttribute("data-action");
     const waiting = told.reminder;
-    if (!waiting || (action !== "reminder-seen" && action !== "reminder-later")) return;
-    if (action === "reminder-seen" && !(await show(waiting))) return;
-    const reply = await postJson("/reminder", { action: action === "reminder-seen" ? "seen" : "later", ...waiting });
-    if (reply.error) return;
-    if (told.reminder === waiting) told = { ...told, reminder: null };
-    unseen = 0;
-    mark();
-    if (action === "reminder-seen") root.querySelector?.(".ov-changes")?.scrollIntoView?.({ block: "start" });
+    if (answering || !waiting || (action !== "reminder-seen" && action !== "reminder-later")) return;
+    answering = true;
+    try {
+      if (action === "reminder-seen" && !(await show(waiting))) return;
+      const reply = await postJson("/reminder", { action: action === "reminder-seen" ? "seen" : "later", ...waiting });
+      if (reply.error) return;
+      if (told.reminder === waiting) told = { ...told, reminder: null };
+      unseen = 0;
+      mark();
+      if (action === "reminder-seen") root.querySelector?.(".ov-changes")?.scrollIntoView?.({ block: "start" });
+    } finally {
+      answering = false;
+    }
   });
   addEventListener("pagehide", () => navigator.sendBeacon?.("/latest.json"));
   watchLatest(

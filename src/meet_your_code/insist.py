@@ -146,9 +146,9 @@ def dismiss(root, git_dir, start, end, action, threshold):
         raise ValueError(f"unknown action {action!r}")
     if reminder(git_dir) != {"from": start, "to": end}:
         return False
-    end_reminder(git_dir)
-    if action == "later":
+    if action == "later":  # queued before it ends, so a failed write keeps the reminder for another try
         snooze(root, start, end, threshold)
+    end_reminder(git_dir)
     return True
 
 

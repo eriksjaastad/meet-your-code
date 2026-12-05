@@ -2452,7 +2452,7 @@ test("a preset chosen on the page changes how the next lesson reaches you", { ti
     await page.locator('[data-tab="group:scripts"]').click(); // away from the lesson, into a detail view
     await page.locator('[data-action="back"]').first().waitFor();
     assert.equal(await page.locator(".ov-changes").count(), 0);
-    await reminder.getByRole("button", { name: "Show me" }).click();
+    await reminder.getByRole("button", { name: "Show me" }).dblclick(); // two clicks overlap: one redraw, one end
     await page.waitForFunction(() => !document.querySelector(".ov-reminder"), null, { timeout: 10_000 });
     await page.locator(".ov-changes-commits li", { hasText: "feat: Step 5" }).waitFor({ timeout: 5_000 });
     assert.equal(await page.title(), title);

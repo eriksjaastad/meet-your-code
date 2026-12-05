@@ -211,6 +211,12 @@ class InsistenceTest(RepoCase):
         self.assertTrue(dismiss(B, C, "later"))
         self.assertIsNone(insist.reminder(self.git_dir))
         self.assertEqual(self.queued(), [(B, C, [insist.SNOOZED])], "a snoozed lesson waits for the review")
+        insist.remind(self.git_dir, A, C)
+        with mock.patch.object(insist.worth, "note_quiet", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            dismiss(A, C, "later")
+        self.assertEqual(insist.reminder(self.git_dir), {"from": A, "to": C}, "a snooze that could not be queued keeps it")
+        self.assertTrue(dismiss(A, C, "later"))
+        self.assertEqual(self.queued()[-1], (A, C, [insist.SNOOZED]))
         with self.assertRaises(ValueError):
             dismiss(B, C, "never")
 

@@ -1757,9 +1757,13 @@ test("an open lesson tab shows the next lesson in place and marks it until viewe
     const page = await browser.newPage();
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
+    // The first draw's merge facts fail (as during a restart): the tab draws its range again at the next ask.
+    let failed = 0;
+    await page.route("**/changes.json*", (route) => (failed++ ? route.continue() : route.fulfill({ status: 503, body: "{}" })));
     await page.goto(url);
     const commits = page.locator(".ov-changes-commits li");
-    await commits.first().waitFor();
+    await commits.first().waitFor({ timeout: 15_000 });
+    assert.equal(failed, 2, "drawn once with the failure, then again");
     assert.deepEqual(await commits.allInnerTexts(), ["feat: Return two"]);
     const title = await page.title();
     // The tester is in another tab.

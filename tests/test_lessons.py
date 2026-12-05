@@ -128,18 +128,28 @@ class LessonUrlTest(unittest.TestCase):
         git(repo, "init", "-q")
         return repo
 
-    def open_with(self, asked_ago):
-        """open_lesson where a lesson tab last asked `asked_ago` seconds ago (None: never; 0 epoch: it closed)."""
+    def open_with(self, asked_ago, earlier_port=9000, closes_during_restart=False):
+        """open_lesson where a lesson tab last asked `asked_ago` seconds ago (None: never; "closed": it closed),
+        the earlier server was on `earlier_port` (None: none), and the new one comes up on 9000."""
         repo, opened = self.repo(), []
         polled = repo / ".git" / "meet-your-code-lessons.polled"
         if asked_ago is not None:
             polled.touch()
             when = 0 if asked_ago == "closed" else time.time() - asked_ago
             os.utime(polled, (when, when))
+        if earlier_port is not None:
+            (repo / ".git" / "meet-your-code-lessons.server").write_text(f"{earlier_port} 77")
         latest = repo / ".git" / "meet-your-code-lessons.latest"
         seen_at_restart = []
+
+        def restart(root):
+            seen_at_restart.append(latest.exists())
+            if closes_during_restart:
+                os.utime(polled, (0, 0))
+            return 9000
+
         with (
-            mock.patch.object(lessons, "_server_port", side_effect=lambda root: seen_at_restart.append(latest.exists()) or 9000),
+            mock.patch.object(lessons, "_server_port", side_effect=restart),
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
             self.assertEqual(lessons.open_lesson(repo, A, B, opener=opened.append), 0)
@@ -152,6 +162,11 @@ class LessonUrlTest(unittest.TestCase):
         for asked_ago in (None, "closed", lessons.WATCHED + 5):
             with self.subTest(asked_ago=asked_ago):
                 self.assertEqual(self.open_with(asked_ago)[0], [url])
+        with self.subTest("the tab closed while the server restarted"):
+            self.assertEqual(self.open_with(1, closes_during_restart=True)[0], [url])
+        for earlier in (9001, None):
+            with self.subTest("the open tab asks a port the new server is not on", earlier=earlier):
+                self.assertEqual(self.open_with(1, earlier_port=earlier)[0], [url])
 
     def test_an_open_tab_is_left_to_update_itself_and_the_browser_is_not_asked(self):
         # A tab in the background may ask only once a minute: still open.

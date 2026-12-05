@@ -1810,8 +1810,9 @@ export function watchLatest(onNew, { shown = "", fetchFn = fetch, every = POLL_M
 
 /** Keep a lesson tab on the newest lesson without taking focus (#9347): a new range is drawn in place, and while
  * the tab is not being looked at its title counts the new ones and its favicon gets a dot, both cleared on view.
- * Closing the tab tells the server, so the next lesson opens a tab again. */
-function followLessons(root, from, to) {
+ * `shown` is the range drawn ("" when the first draw failed, so it is drawn again). Closing the tab tells the server,
+ * so the next lesson opens a tab again. */
+function followLessons(root, shown) {
   const icon = document.querySelector('link[rel="icon"]');
   const plainIcon = icon?.getAttribute("href");
   let unseen = 0;
@@ -1835,7 +1836,7 @@ function followLessons(root, from, to) {
       mark();
       return drawn.ok;
     },
-    { shown: `${from}..${to}` },
+    { shown },
   );
 }
 
@@ -1843,5 +1844,6 @@ if (typeof document !== "undefined" && typeof fetch === "function") {
   const root = document.getElementById("app");
   const query = new URLSearchParams(location.search);
   // Only a lesson tab (opened on a range) follows new lessons; the plain overview stays as drawn.
-  if (root) boot(root).then((drawn) => query.get("from") && query.get("to") && followLessons(drawn.root, query.get("from"), query.get("to")));
+  const [from, to] = [query.get("from"), query.get("to")];
+  if (root) boot(root).then((drawn) => from && to && followLessons(drawn.root, drawn.ok ? `${from}..${to}` : ""));
 }

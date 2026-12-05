@@ -279,6 +279,14 @@ def _watched(git_dir):
     return time.time() - asked < WATCHED
 
 
+def _port_in(git_dir):
+    """The port the server record for this checkout names, or None without a readable one."""
+    try:
+        return int((Path(git_dir) / "meet-your-code-lessons.server").read_text().split()[0])
+    except (OSError, ValueError, IndexError):  # governance: allow-silent SF002: no record means no earlier server, so no tab can be asking it
+        return None
+
+
 def _record_latest(git_dir, start, end):
     """Record start..end as the checkout's newest lesson, whole or not at all, for an open tab to pick up.
     Each hook writes its own temporary file, so two merges' hooks never rename each other's."""
@@ -298,10 +306,13 @@ def open_lesson(root, start, end, opener=_open_browser):
         git_dir = _git(root, "rev-parse", "--absolute-git-dir")
         if git_dir is None:
             raise OSError(f"{root} is not a git repository")
-        watched = _watched(git_dir)
-        url = lesson_url(_server_port(root), start, end)
+        before = _port_in(git_dir)
+        port = _server_port(root)
+        url = lesson_url(port, start, end)
         _record_latest(git_dir, start, end)
-        if watched:
+        # Asked after the restart, so a tab closed meanwhile counts as closed; an open tab still asks the old
+        # port, so a server that had to move to another one needs a new tab.
+        if port == before and _watched(git_dir):
             print(f"meet-your-code: the open lesson tab shows {url} by itself", flush=True)
         else:
             opener(url)

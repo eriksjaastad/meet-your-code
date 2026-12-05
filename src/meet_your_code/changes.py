@@ -188,21 +188,27 @@ def _member_file(member, boxes):
     return member.get("file") or str(member.get("id", "")).split(":")[0]
 
 
+def _ids(members):
+    return {str(m.get("id")) for m in members if isinstance(m, dict)}
+
+
 def parts(payload):
-    """Every component and shared helper file in the overview, with the files its functions sit in."""
+    """Every component and shared helper file in the overview, with the files its functions sit in and their ids."""
     boxes = payload.get("boxes") or {}
     found = []
     for language, field in SECTIONS:
         info = payload.get(field) or {}
         for comp in info.get("components") or []:
-            files = {_member_file(m, boxes) for m in comp.get("members") or []}
-            found.append({"kind": "component", "language": language, "name": comp["name"], "files": files})
+            members = comp.get("members") or []
+            files = {_member_file(m, boxes) for m in members}
+            found.append({"kind": "component", "language": language, "name": comp["name"], "files": files, "members": _ids(members)})
         for item in info.get("shared") or []:
-            files = {_member_file(m, boxes) for m in item.get("members") or []}
+            members = item.get("members") or []
+            files = {_member_file(m, boxes) for m in members}
             if item.get("file"):
                 files.add(item["file"])
             name = item.get("file") or item["name"]  # the key the page opens a shared helper by
-            found.append({"kind": "shared", "language": language, "name": name, "files": files})
+            found.append({"kind": "shared", "language": language, "name": name, "files": files, "members": _ids(members)})
     return found
 
 
@@ -221,7 +227,7 @@ def changes(snap, payload, start, end):
         for part in parts(payload):
             files = sorted(part["files"].intersection(changed))
             if files:
-                hit.append({**part, "files": files})
+                hit.append({"kind": part["kind"], "language": part["language"], "name": part["name"], "files": files})
                 placed.update(files)
     return {
         "drawn": drawn,

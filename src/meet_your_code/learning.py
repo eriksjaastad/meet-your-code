@@ -25,10 +25,15 @@ LOG_NAME = "learning-log.jsonl"
 _LOCK = threading.Lock()
 
 
+def home():
+    """The folder this computer's learning records live in: MEET_YOUR_CODE_HOME (for tests and checks) or ~/.meet-your-code."""
+    folder = os.environ.get("MEET_YOUR_CODE_HOME")
+    return Path(folder).expanduser() if folder else Path.home() / ".meet-your-code"
+
+
 def log_path():
-    """Where the log lives: MEET_YOUR_CODE_HOME (for tests and checks) or ~/.meet-your-code."""
-    home = os.environ.get("MEET_YOUR_CODE_HOME")
-    return Path(home).expanduser() / LOG_NAME if home else Path.home() / ".meet-your-code" / LOG_NAME
+    """Where the log lives, in `home()`."""
+    return home() / LOG_NAME
 
 
 def _lines(path):

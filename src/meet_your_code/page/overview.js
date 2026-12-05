@@ -1148,9 +1148,15 @@ export function renderPairLesson(pair, talk = {}, mode = "vibe") {
 
 const SECTION_OF = { python: "py", javascript: "js" };
 
-/** The keys "<kind>:<language>:<name>" of the components and shared helper files a merge changed (#9326). */
+/** The keys "<kind>:<language>:<name>" of the components and shared helper files a merge changed (#9326), leaving
+ * out those taught before and unchanged since (#9349): those are not new. */
 function changedParts(changes) {
-  return new Set(list(changes?.parts).filter((p) => typeof p?.name === "string").map((p) => `${p.kind}:${p.language}:${p.name}`));
+  return new Set(newParts(changes).filter((p) => typeof p?.name === "string").map((p) => `${p.kind}:${p.language}:${p.name}`));
+}
+
+// The parts a lesson teaches as new: every changed part but those the server says were taught and have not changed since.
+function newParts(changes) {
+  return list(changes?.parts).filter((p) => !p?.taught);
 }
 
 export const CHANGES_TITLE = "What changed in this merge";
@@ -1179,23 +1185,24 @@ export function renderChanges(changes, data = {}, teach = undefined, merge = {})
   const parts = list(changes.parts).filter((p) => typeof p?.name === "string" && SECTION_OF[p.language]);
   // Name the language only when the merge changed parts in both.
   const both = new Set(parts.map((p) => p.language)).size > 1;
-  const cards = parts
-    .map((p) => {
-      const files = strings(p.files);
-      const shared = p.kind === "shared";
-      const lang = both ? ` (${LANGUAGE_LABELS[p.language] || p.language})` : "";
-      // A shared helper's card is titled by its short name, as on the Shared helpers tab.
-      const info = data?.[p.language === "python" ? "components" : "js_components"];
-      const title = shared ? list(info?.shared).find((x) => (x.file || x.name) === p.name)?.name || p.name : p.name;
-      return `<button type="button" class="ov-card ov-changed" data-action="open-changed" data-section="${esc(SECTION_OF[p.language])}" data-kind="${esc(p.kind)}" data-name="${esc(p.name)}">
+  // A part taught before and unchanged since (#9349) is marked taught, not taught again as new.
+  const card = (p) => {
+    const files = strings(p.files);
+    const shared = p.kind === "shared";
+    const lang = both ? ` (${LANGUAGE_LABELS[p.language] || p.language})` : "";
+    // A shared helper's card is titled by its short name, as on the Shared helpers tab.
+    const info = data?.[p.language === "python" ? "components" : "js_components"];
+    const title = shared ? list(info?.shared).find((x) => (x.file || x.name) === p.name)?.name || p.name : p.name;
+    return `<button type="button" class="ov-card ${p.taught ? "ov-taught" : "ov-changed"}" data-action="open-changed" data-section="${esc(SECTION_OF[p.language])}" data-kind="${esc(p.kind)}" data-name="${esc(p.name)}">
           <div class="ov-card-head"><span class="ov-card-title${shared ? " mono" : ""}">${esc(title + lang)}</span>${
             shared ? `<span class="ov-kind-badge ov-kind-shared">shared</span>` : ""
-          }</div>
+          }${p.taught ? `<span class="ov-taught-badge">taught</span>` : ""}</div>
           <div class="ov-card-meta">${esc(plural(files.length, "file", "files"))} changed: <span class="mono ov-path">${files.map(esc).join(", ")}</span></div>
-          <div class="ov-card-meta">Open its lesson &rarr;</div>
+          <div class="ov-card-meta">${p.taught ? "Unchanged since you were taught it. Open its lesson again" : "Open its lesson"} &rarr;</div>
         </button>`;
-    })
-    .join("");
+  };
+  const cards = parts.filter((p) => !p.taught).map(card).join("");
+  const taught = parts.filter((p) => p.taught).map(card).join("");
   const named = (title, items) =>
     items.length
       ? `<h3 class="ov-changes-sub">${esc(title)}</h3><ul class="ov-changes-files">${items.map((f) => `<li class="mono">${esc(f)}</li>`).join("")}</ul>`
@@ -1203,21 +1210,23 @@ export function renderChanges(changes, data = {}, teach = undefined, merge = {})
   const more = total > commits.length ? `<li>+${esc(total - commits.length)} more</li>` : "";
   return `<section class="ov-changes" aria-label="${esc(CHANGES_TITLE)}">
     ${head}
-    ${cards ? `<p class="ov-card-meta">${esc(MARKS_NOTE)}</p>` : ""}
+    ${cards || taught ? `<p class="ov-card-meta">${esc(MARKS_NOTE)}</p>` : ""}
+    ${changes.recorded?.error ? `<p class="ov-error" role="alert">Could not note what this lesson taught, so the next one may teach it again: ${esc(changes.recorded.error)}</p>` : ""}
     ${unplaced ? `<p class="ov-notice" role="alert">${esc(unplaced)}</p>` : ""}
     ${commits.length ? `<ul class="ov-changes-commits">${commits.map((c) => `<li>${esc(c)}</li>`).join("")}${more}</ul>` : ""}
-    ${cards ? `<h3 class="ov-changes-sub">Parts of your program it changed</h3><div class="ov-grid">${cards}</div>` : unplaced ? "" : `<p class="ov-empty">It changed no charted part of your program.</p>`}
+    ${cards ? `<h3 class="ov-changes-sub">Parts of your program it changed</h3><div class="ov-grid">${cards}</div>` : unplaced || taught ? "" : `<p class="ov-empty">It changed no charted part of your program.</p>`}
+    ${taught ? `<h3 class="ov-changes-sub">Already taught, unchanged since</h3><div class="ov-grid">${taught}</div>` : ""}
     ${named(unplaced ? "Changed files" : "Changed files in no part", strings(changes.outside))}
     ${named("Deleted files", strings(changes.deleted))}
     ${renderMergeQuestion(changes, mergeLesson(changes, teach), merge)}
   </section>`;
 }
 
-/** The lesson whose question a merge asks (#9327): the first changed part's own, the one its Practice your
- * answer asks. undefined when the merge changed no part that has a lesson. */
+/** The lesson whose question a merge asks (#9327): the first new part's own, the one its Practice your answer asks.
+ * undefined when the merge changed no part that has a lesson, or only parts already taught (#9349). */
 export function mergeLesson(changes, teach) {
   const lessons = list(teach?.lessons);
-  for (const p of list(changes?.parts)) {
+  for (const p of newParts(changes)) {
     const found = lessons.find((x) => x?.id === `${p?.kind}:${p?.language}:${p?.name}` && typeof x.question === "string");
     if (found) return found;
   }
@@ -1520,6 +1529,11 @@ export function postTeacher(body) {
   return postJson("/teacher", body);
 }
 
+/** POST that the lesson `{from, to}` was shown (#9349), so the server notes the parts it taught as new. */
+export function postTaught(body) {
+  return postJson("/taught", body);
+}
+
 /** POST a merge question's answer or skip to the learning log (#9327); a refusal keeps the server's other fields. */
 export function postLessonLog(body) {
   return postJson("/lesson-log", body);
@@ -1707,6 +1721,27 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
   });
 
   draw();
+  return draw;
+}
+
+/** Note the lesson on show as taught (#9349) once it is in view: now, or when a hidden tab is next looked at, unless
+ * a newer lesson has replaced it by then (`root` left the page). A failed note is said on the page, via `redraw`. */
+export function noteTaught(root, changes, redraw, post = postTaught, doc = globalThis.document) {
+  const note = async () => {
+    if (root.isConnected === false) return;
+    const reply = await post({ from: changes.from, to: changes.to });
+    if (reply?.error) {
+      changes.recorded = reply;
+      redraw();
+    }
+  };
+  if (!doc?.hidden) return note();
+  const seen = () => {
+    if (doc.hidden) return;
+    doc.removeEventListener("visibilitychange", seen);
+    note();
+  };
+  doc.addEventListener("visibilitychange", seen);
 }
 
 // The questions packet, undefined when this server has none (404), or {error} when loading it failed.
@@ -1769,8 +1804,11 @@ export async function boot(root, search = globalThis.location?.search) {
     }
     const teach = await loadTeach();
     const changes = await loadChanges(search);
-    createApp(root, data, teach, postTeacher, modeStore, changes, postLessonLog, loadLearning);
-    return { root, ok: !teach?.error && !changes?.error };
+    const redraw = createApp(root, data, teach, postTeacher, modeStore, changes, postLessonLog, loadLearning);
+    const ok = !teach?.error && !changes?.error;
+    // A lesson drawn whole that shows new parts is noted as taught once seen, so the next one marks them (#9349).
+    if (ok && changes && newParts(changes).length) noteTaught(root, changes, redraw);
+    return { root, ok };
   } catch (err) {
     root.innerHTML = `<div class="ov-error">Could not load project overview: ${esc(err?.message || err)}</div>`;
     return { root, ok: false };

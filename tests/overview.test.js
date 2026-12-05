@@ -655,6 +655,30 @@ test("a merge that changed a part asks that part's own question; one with no par
   assert.equal(broken.includes("merge_answer"), false);
 });
 
+// #9349: a part the server says was taught before and is unchanged since is marked taught, never taught as new.
+test("a part already taught is marked taught, not counted or asked about as new", () => {
+  const data = samplePythonData();
+  const [demo, util] = sampleChanges().parts;
+  const changes = mergeChanges({ parts: [{ ...demo, taught: { at: FROM, date: "2026-12-05T10:00:00+01:00" } }, { ...util, taught: null }] });
+  const html = renderOverview(data, initialState(data), lessonTeach(), new Set(), {}, changes);
+  const taughtAt = html.indexOf("Already taught, unchanged since");
+  assert.ok(taughtAt > html.indexOf("Parts of your program it changed"));
+  assert.match(html.slice(taughtAt), /class="ov-card ov-taught" data-action="open-changed" data-section="py" data-kind="component" data-name="demo">[\s\S]*?<span class="ov-taught-badge">taught<\/span>/);
+  assert.match(html.slice(0, taughtAt), /class="ov-card ov-changed" data-action="open-changed"[^>]*data-name="sub\/util.py"/);
+  assert.equal(mergeLesson(changes, lessonTeach()).id, "shared:python:sub/util.py", "the question is the new part's");
+  assert.match(html, /class="ov-card" data-action="select-tab" data-tab="group:commands"/, "its group is not marked changed");
+  // Only taught parts: no question and no "changed no part", the taught list alone.
+  const all = mergeChanges({ parts: [{ ...demo, taught: { at: FROM } }] });
+  const page = renderOverview(data, initialState(data), lessonTeach(), new Set(), {}, all);
+  assert.equal(page.includes("ov-merge-question"), false);
+  assert.equal(page.includes("It changed no charted part"), false);
+  assert.equal(page.includes("Parts of your program it changed"), false);
+  assert.ok(page.includes(MARKS_NOTE));
+  // A failed note is said, so the next lesson teaching it again is no surprise.
+  const failed = renderChanges(mergeChanges({ recorded: { error: "disk <full>" } }), data);
+  assert.ok(failed.includes("Could not note what this lesson taught, so the next one may teach it again: disk &lt;full&gt;"));
+});
+
 test("skipping posts once, with the merge's range, and the page says Skipped", async () => {
   const data = samplePythonData();
   const { root, click } = formRoot({ merge_answer: "half typed" });
@@ -1673,6 +1697,75 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
     assert.equal(typeof lines[0].coaching.missed, "number");
   } finally {
     run.kill();
+    await browser?.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// #9349 in a real browser: a lesson shown is remembered past a server restart, so the next lesson over both changes
+// teaches only the part that changed since; the part already taught is marked taught.
+test("a second change teaches only the new part, after a server restart", { timeout: 90_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "myc-taught-"));
+  const home = mkdtempSync(join(tmpdir(), "myc-home-"));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home };
+  delete env.MEET_YOUR_CODE_MODEL;
+  delete env.ASBUILT_MODEL;
+  const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
+  const commit = (message) => (git("add", "-A"), git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message), git("rev-parse", "HEAD"));
+  const source = (name, n) => `def ${name}():\n    return ${n}\n\nif __name__ == "__main__":\n    ${name}()\n`;
+  const serve = () => {
+    const run = spawn("uv", ["run", "-q", "meet-your-code", dir, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"], signal: t.signal, env });
+    const address = new Promise((resolve, reject) => {
+      let out = "";
+      run.stdout.on("data", (part) => {
+        out += part;
+        const found = out.match(/http:\/\/127\.0\.0\.1:\d+\//);
+        if (found) resolve(found[0]);
+      });
+      run.on("exit", (code) => reject(new Error(`meet-your-code exited ${code} before printing its address`)));
+    });
+    address.catch(() => {});
+    return { run, address };
+  };
+  // Show the lesson from..to and wait for the page to note what it taught.
+  const show = async (page, address, from, to) => {
+    const noted = page.waitForResponse((r) => r.url().endsWith("/taught"));
+    await page.goto(`${address}?from=${from}&to=${to}`);
+    assert.equal((await noted).status(), 200);
+    await page.locator(".ov-changes").waitFor();
+  };
+  const names = (locator) => locator.evaluateAll((els) => els.map((e) => e.dataset.name));
+  git("init", "-q");
+  writeFileSync(join(dir, "a.py"), source("main", 1));
+  writeFileSync(join(dir, "b.py"), source("run", 1));
+  const first = commit("first");
+  writeFileSync(join(dir, "a.py"), source("main", 2));
+  const second = commit("feat: Change a");
+  let server = serve();
+  let browser;
+  try {
+    browser = await chromium.launch({ args: ["--use-mock-keychain"] });
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await show(page, await server.address, first, second);
+    assert.deepEqual(await names(page.locator(".ov-changed[data-action=open-changed]")), ["a"]);
+    server.run.kill();
+
+    writeFileSync(join(dir, "b.py"), source("run", 2));
+    const third = commit("feat: Change b");
+    server = serve(); // drawn from the new commit, as `lessons open` restarts it
+    await show(page, await server.address, first, third); // a merge holding both changes
+    assert.deepEqual(await names(page.locator(".ov-changed[data-action=open-changed]")), ["b"], "only b is new");
+    assert.deepEqual(await names(page.locator(".ov-taught")), ["a"], "a is marked, not taught again");
+    assert.equal(await page.locator('.ov-taught[data-name="a"] .ov-taught-badge').innerText(), "taught");
+    assert.equal(await page.locator(".ov-merge-q").innerText(), "“What is b for?”");
+    assert.deepEqual(errors, []);
+    const lines = readFileSync(join(home, "taught.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(lines.map((l) => [l.from, l.to, l.parts]), [[first, second, ["component:python:a"]], [first, third, ["component:python:b"]]]);
+  } finally {
+    server.run.kill();
     await browser?.close();
     rmSync(dir, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });

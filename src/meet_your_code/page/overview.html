@@ -1627,7 +1627,128 @@
       white-space: pre-wrap;
     }
 
+    /* #9356: the reminder that stays until a lesson is opened or snoozed, and how lessons reach you. */
+    #reminder, #lesson-settings {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+    #reminder:empty, #lesson-settings:empty {
+      display: none;
+    }
+    #reminder {
+      padding-top: 18px;
+    }
+    #lesson-settings {
+      padding-bottom: 48px;
+    }
+    .ov-reminder {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 16px;
+      background: var(--accent-bg);
+      border: 2px solid var(--ink);
+      border-radius: var(--wobble-card);
+      box-shadow: 4px 5px 0 var(--chalk-yellow), 4px 5px 0 1.5px var(--ink);
+    }
+    .ov-reminder-words {
+      margin-right: auto;
+      font-family: "Kalam", cursive;
+      font-size: 20px;
+      font-weight: 700;
+    }
+    .ov-reminder button {
+      appearance: none;
+      font-family: "Kalam", cursive;
+      font-size: 18px;
+      font-weight: 700;
+      color: #fff;
+      background: var(--accent);
+      border: 2px solid var(--ink);
+      border-radius: var(--wobble);
+      padding: 6px 16px;
+      cursor: pointer;
+    }
+    .ov-reminder button.ov-skip {
+      color: var(--ink);
+      background: var(--paper-card);
+    }
+    .ov-settings {
+      border-top: 1.5px dashed var(--rule-strong);
+      padding-top: 18px;
+    }
+    .ov-settings h2 {
+      margin: 0 0 4px;
+      font-family: "Kalam", cursive;
+      font-size: 24px;
+    }
+    .ov-settings h3 {
+      margin: 14px 0 6px;
+      font-size: 15.5px;
+      color: var(--ink-muted);
+    }
+    .ov-settings-now {
+      margin: 0 0 12px;
+      color: var(--ink-muted);
+    }
+    .ov-settings-presets {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .ov-settings-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .ov-setting {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      text-align: left;
+      appearance: none;
+      font: inherit;
+      color: var(--ink);
+      background: var(--paper-card);
+      border: 1.5px solid var(--rule-strong);
+      border-radius: 10px;
+      padding: 10px 14px;
+      cursor: pointer;
+    }
+    .ov-setting[aria-pressed="true"] {
+      background: var(--accent-bg);
+      border: 2px solid var(--accent);
+    }
+    .ov-setting:disabled {
+      cursor: progress;
+      opacity: 0.7;
+    }
+    .ov-setting-name {
+      font-weight: 700;
+    }
+    .ov-setting-about {
+      font-size: 14.5px;
+      color: var(--ink-muted);
+    }
+    .ov-settings-fine {
+      margin-top: 14px;
+    }
+    .ov-settings-fine summary {
+      cursor: pointer;
+      color: var(--accent);
+      font-weight: 700;
+    }
+    .ov-settings .ov-error {
+      margin-top: 12px;
+    }
+
     @media (max-width: 980px) {
+      #reminder, #lesson-settings {
+        padding-left: 14px;
+        padding-right: 14px;
+      }
       #app, #browser-app {
         padding: 16px 14px 44px;
       }
@@ -1665,9 +1786,11 @@
   </style>
 </head>
 <body>
+  <div id="reminder"></div>
   <div id="app">
     <p class="ov-empty">Loading project overview…</p>
   </div>
+  <div id="lesson-settings"></div>
   <script type="module" src="/overview.js"></script>
 </body>
 </html>

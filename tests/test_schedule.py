@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from meet_your_code import lessons, schedule
+from meet_your_code import insist, lessons, schedule
 from meet_your_code.cli import main
 
 GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
@@ -183,7 +183,7 @@ class SnoozeTest(ScheduleCase):
         """What the commit and merge hooks run, with the parser's verdict given."""
         with (
             mock.patch.object(lessons.worth, "classify", return_value=verdict),
-            mock.patch.object(lessons, "open_lesson", side_effect=lambda r, s, e: self.opener(r, s, e)),
+            mock.patch.object(lessons, "open_lesson", side_effect=lambda r, s, e, **k: self.opener(r, s, e)),
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
             self.assertEqual(lessons.check_and_open(self.repo, start, end), 0)
@@ -298,6 +298,63 @@ class SnoozeTest(ScheduleCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 schedule.parse_duration(text)
         self.assertEqual(schedule.parse_duration("1h30m"), timedelta(minutes=90))
+
+
+class PresetTest(ScheduleCase):
+    """#9356's presets set the review through insist.set_review, and its Later goes through the snooze."""
+
+    def test_the_study_session_preset_turns_the_daily_review_on_and_another_preset_off(self):
+        git_dir = self.repo / ".git"
+        insist.set_review(git_dir, "daily")
+        self.assertEqual(schedule.settings(self.repo)["daily"], schedule.DAILY)
+        self.assertEqual(self.plist()["StartCalendarInterval"], [{"Hour": 18, "Minute": 0}])
+        insist.set_review(git_dir, "off")
+        self.assertIsNone(schedule.settings(self.repo)["daily"])
+        self.assertFalse(self.loaded())
+
+    def test_keeping_the_saved_choice_never_undoes_a_review_set_by_hand(self):
+        schedule.set_review(self.repo, "daily", time="07:30", at=at(4, 6))
+        insist.set_review(self.repo / ".git", "off")  # `lessons on` with no flags keeps the saved "off"
+        self.assertEqual(schedule.settings(self.repo)["daily"], "07:30")
+        insist.set_review(self.repo / ".git", "daily")
+        self.assertEqual(schedule.settings(self.repo)["daily"], "07:30", "the time set by hand stays")
+
+    def test_later_on_a_reminder_is_held_while_snoozed_and_queued_for_the_review_otherwise(self):
+        second = self.commit("two")
+        insist.snooze(self.repo, self.first, second, "behaviour")
+        self.assertEqual(schedule.quiet_counts(self.repo, self.first, second), [{"what": "1 lesson put off with Later", "count": 1}])
+        schedule.set_snooze(self.repo, timedelta(hours=1))
+        third = self.commit("three")
+        insist.snooze(self.repo, second, third, "behaviour")
+        self.assertEqual(schedule.settings(self.repo)["snooze"]["held"], [[second, third]])
+
+    def test_a_review_opens_a_tab_even_where_lessons_are_quiet(self):
+        insist.save(self.repo / ".git", {"insistence": "quiet", "wording": "new", "review": "off"})
+        second = self.commit("two")
+        opened = []
+        with (
+            mock.patch.object(lessons, "_server_port", return_value=9123),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(lessons.open_lesson(self.repo, self.first, second, opener=opened.append, review="daily"), 0)
+            self.assertEqual(lessons.open_lesson(self.repo, self.first, second, opener=opened.append), 0)
+        self.assertEqual(len(opened), 1, "the plain lesson waits quietly; the review opens")
+        self.assertIn("review=daily", opened[0])
+
+    def test_a_review_in_a_new_repository_covers_its_first_commit(self):
+        fresh = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        git(fresh, "init", "-q")
+        schedule.set_review(fresh, "daily", time="18:00", at=at(4, 9))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            schedule.tick(fresh, at(4, 18), self.opener)
+        self.assertIn("nothing changed", out.getvalue())
+        (fresh / "a.py").write_text("x = 1\n")
+        git(fresh, "add", "a.py")
+        git(fresh, *COMMIT, "-m", "first")
+        empty = schedule.settings(fresh)["last"]["commit"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.tick(fresh, at(5, 18), self.opener)
+        self.assertEqual(self.opened, [(empty, git(fresh, "rev-parse", "HEAD"), "daily")])
 
 
 class QuietCountsTest(ScheduleCase):

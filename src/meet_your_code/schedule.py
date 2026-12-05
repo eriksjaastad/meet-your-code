@@ -31,6 +31,7 @@ from meet_your_code import learning, lessons, worth
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _FULL = dict(zip(DAYS, ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"), strict=True))
 REVIEWS = ("daily", "weekly")
+DAILY = "18:00"  # the daily review's time when a preset turns it on (insist.set_review)
 _TIME = re.compile(r"([01]?\d|2[0-3]):([0-5]\d)")
 _DURATION = re.compile(r"(?:(\d+)h)?(?:(\d+)m)?")
 # Quiet changes by what worth.py said of them, as the review names them: "3 small text edits".
@@ -49,6 +50,8 @@ _QUIET_WORDS = {
     "config": ("config change", "config changes"),
     "config or other files": ("config change", "config changes"),
     "config with no new package or command": ("config change", "config changes"),
+    "snoozed": ("lesson put off with Later", "lessons put off with Later"),  # insist.SNOOZED
+    "waiting": ("lesson no tab showed", "lessons no tab showed"),  # insist.QUIETED: worth teaching, at insistence quiet
 }
 _OTHER = ("other change", "other changes")  # what a higher threshold kept quiet: a new function under "big", say
 
@@ -127,10 +130,22 @@ def _locked(git_dir):
 
 
 def _head(root):
+    """HEAD's commit, or before the first commit one of no files, made the same way each time (as the commit hook
+    does), so a review set in a new repository covers its first commit."""
     found = lessons._git(root, "rev-parse", "-q", "--verify", "HEAD^{commit}")
-    if found is None:
-        raise OSError(f"{root} has no commit yet")
-    return found
+    if found is not None:
+        return found
+    tree = lessons._git(root, "hash-object", "-t", "tree", "-w", "/dev/null")
+    who = {f"GIT_{role}_{part}": value for role in ("AUTHOR", "COMMITTER")
+           for part, value in (("NAME", "Meet Your Code"), ("EMAIL", "lessons@meet-your-code.invalid"), ("DATE", "@0 +0000"))}
+    try:
+        made = subprocess.run(["git", "commit-tree", "--no-gpg-sign", tree or "", "-m", "Nothing yet"], cwd=root,
+                              env={**os.environ, **who}, capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        raise OSError("git commit-tree did not answer in 20 s") from None
+    if tree is None or made.returncode != 0:
+        raise OSError(f"git could not make a starting commit in {root}: {made.stderr.strip()}")
+    return made.stdout.strip()
 
 
 def _root(cwd):

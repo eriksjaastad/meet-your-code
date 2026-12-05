@@ -1,0 +1,182 @@
+"""How insistent lessons are and what their reminder says, with three presets that set everything at once (#9356,
+D-037). People learn differently: as it happens, finished features only, or in a study session. Each preset is one
+choice of trigger, threshold, insistence, wording and review, so the right amount of insistent is one click away.
+Settings live in the repository's .git folder beside the trigger and threshold `lessons on` saves there."""
+
+import os
+from pathlib import Path
+
+from meet_your_code import worth
+
+# How a lesson worth teaching reaches you, least insistent first.
+INSISTENCE = {
+    "quiet": "Only mark the tab",  # an open lesson tab counts it in its title and favicon; no tab ever opens
+    "background": "Open a tab in the background",  # today's behaviour (#9347): a tab opens without taking focus
+    "reminder": "Keep a reminder until I look",  # the tab opens, and its reminder stays until opened or snoozed
+}
+# What the reminder says: the code behind the change, never git mechanics.
+WORDINGS = {
+    "new": "Something new you haven't seen",
+    "question": "What's the code behind the change you just made?",
+}
+# Whether the day's quiet changes come back as a review (#9351 owns the schedule; see set_review).
+REVIEWS = ("off", "daily")
+PRESETS = {
+    "as-it-happens": {
+        "name": "As it happens",
+        "about": "After each commit worth teaching, a lesson opens in the background with a question while it is "
+        "fresh, and its reminder stays until you look.",
+        "trigger": "commit", "threshold": "behaviour", "insistence": "reminder", "wording": "question", "review": "off",
+    },
+    "finished-features": {
+        "name": "Finished features",
+        "about": "After each merge worth teaching, a lesson opens in a background tab.",
+        "trigger": "merge", "threshold": "behaviour", "insistence": "background", "wording": "new", "review": "off",
+    },
+    "study-session": {
+        "name": "Study session",
+        "about": "No tab opens. Lessons wait, marked in a lesson tab you keep open, for a daily review.",
+        "trigger": "merge", "threshold": "behaviour", "insistence": "quiet", "wording": "new", "review": "daily",
+    },
+}
+DEFAULT_PRESET = "finished-features"  # what lessons did before #9356, so an earlier install keeps behaving the same
+FIELDS = ("trigger", "threshold", "insistence", "wording", "review")
+SAVED = {"insistence": INSISTENCE, "wording": WORDINGS, "review": REVIEWS}  # the fields this module keeps
+
+
+def choices():
+    """Every choice in the words the local page shows them in, so the page keeps no copy of its own."""
+    return {
+        "presets": {key: {"name": p["name"], "about": p["about"]} for key, p in PRESETS.items()},
+        "insistence": INSISTENCE,
+        "wordings": WORDINGS,
+    }
+
+
+def state_file(git_dir, name):
+    """One of the files in .git where lessons keep this repository's state."""
+    return Path(git_dir) / f"meet-your-code-lessons.{name}"
+
+
+def read(git_dir):
+    """The saved insistence, wording and review, each the default preset's when none (or an unknown one) is saved."""
+    found = {}
+    for name, allowed in SAVED.items():
+        path = state_file(git_dir, name)
+        word = path.read_text().strip() if path.exists() else ""
+        found[name] = word if word in allowed else PRESETS[DEFAULT_PRESET][name]
+    return found
+
+
+def save(git_dir, values):
+    """Save the insistence and wording, then the review through set_review."""
+    for name in ("insistence", "wording"):
+        _write(state_file(git_dir, name), values[name])
+    set_review(git_dir, values["review"])
+
+
+def set_review(git_dir, review):
+    """Keep the preset's review choice, and when it changes, hand it to the scheduled review (#9351): "daily" turns
+    the daily review on (at the time already set, else schedule.DAILY), "off" turns it off. Only a change is handed
+    on, so `lessons on` keeping the saved choice never undoes a review set with `lessons review`."""
+    before = read(git_dir)["review"]
+    _write(state_file(git_dir, "review"), review)
+    if review == before:
+        return
+    from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
+
+    if review == "daily":
+        schedule.set_review(git_dir, "daily", time=schedule.settings(git_dir)["daily"] or schedule.DAILY)
+    else:
+        schedule.set_review(git_dir, "daily")
+
+
+def forget(git_dir, checkout_dir):
+    """Remove the saved settings, as `lessons off` removes the trigger and threshold, and the checkout's reminder."""
+    for name in SAVED:
+        state_file(git_dir, name).unlink(missing_ok=True)  # governance: allow-delete DS001: our own saved settings, which lessons on writes
+    end_reminder(checkout_dir)
+
+
+def resolve(asked, saved):
+    """Every field: the one asked for, else the asked preset's, else the one saved, else the default preset's.
+    Unknown values are refused with ValueError, so a page or a hand-made request cannot save one."""
+    preset = asked.get("preset")
+    if preset is not None and preset not in PRESETS:
+        raise ValueError(f"no preset called {preset!r}; there are {', '.join(PRESETS)}")
+    values = {}
+    for name in FIELDS:
+        value = asked.get(name)
+        if value is None:
+            value = PRESETS[preset][name] if preset else saved.get(name) or PRESETS[DEFAULT_PRESET][name]
+        values[name] = value
+    for name, allowed in SAVED.items():
+        if values[name] not in allowed:
+            raise ValueError(f"{name} {values[name]!r} is not one of {', '.join(allowed)}")
+    return values
+
+
+def preset_of(values):
+    """The preset whose every field matches `values`, or None when they are a custom mix."""
+    return next((key for key, p in PRESETS.items() if all(p[name] == values.get(name) for name in FIELDS)), None)
+
+
+def remind(git_dir, start, end):
+    """Keep a reminder for the lesson start..end until it is opened or snoozed; a newer lesson's replaces it."""
+    _write(state_file(git_dir, "reminder"), f"{start} {end}")
+
+
+def reminder(git_dir):
+    """The lesson range a reminder waits on, as {"from", "to"}, or None when none waits (OSError for a broken file)."""
+    path = state_file(git_dir, "reminder")
+    try:
+        start, end = path.read_text().split()
+    except FileNotFoundError:  # governance: allow-silent SF002: no file means no reminder waits
+        return None
+    except ValueError:
+        raise OSError(f"{path} does not hold one lesson range") from None
+    return {"from": start, "to": end}
+
+
+def waiting(git_dir, settings_dir):
+    """The reminder that waits in the checkout at `git_dir`, while the insistence saved in `settings_dir` is still
+    reminder: lowering it (or `lessons off`, from any worktree) quiets a reminder kept from before."""
+    return reminder(git_dir) if read(settings_dir)["insistence"] == "reminder" else None
+
+
+def end_reminder(git_dir):
+    """Remove the checkout's reminder, whatever lesson it was for."""
+    state_file(git_dir, "reminder").unlink(missing_ok=True)  # governance: allow-delete DS001: our own reminder, which remind writes
+
+
+def dismiss(root, git_dir, start, end, action, threshold):
+    """End the reminder for start..end because it was opened ("seen") or snoozed ("later"). A newer lesson's reminder
+    stays, so a click on a page that had not caught up yet never clears it. Whether one was ended."""
+    if action not in ("seen", "later"):
+        raise ValueError(f"unknown action {action!r}")
+    if reminder(git_dir) != {"from": start, "to": end}:
+        return False
+    if action == "later":  # queued before it ends, so a failed write keeps the reminder for another try
+        snooze(root, start, end, threshold)
+    end_reminder(git_dir)
+    return True
+
+
+SNOOZED = "snoozed: Later on its reminder"
+QUIETED = "waiting: lessons are quiet here, so no tab opened"
+
+
+def snooze(root, start, end, threshold):
+    """Later on a reminder: while `lessons snooze` runs (#9351) the lesson is held for the session at its end;
+    otherwise it goes in quiet.jsonl, the queue the next review reads, so it is not lost."""
+    from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
+
+    if not schedule.hold(root, start, end):
+        worth.note_quiet(root, start, end, {"weight": "", "reasons": [("", SNOOZED)]}, threshold)
+
+
+def _write(path, word):
+    """Write one setting whole, so a crash leaves the old value or the new one."""
+    part = path.with_name(f"{path.name}.{os.getpid()}.part")
+    part.write_text(f"{word}\n")
+    os.replace(part, path)

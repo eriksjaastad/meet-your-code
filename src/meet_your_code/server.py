@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from meet_your_code import changes, learning, lessons, schedule, taught, teach, teacher
+from meet_your_code import changes, insist, learning, lessons, schedule, taught, teach, teacher
 from meet_your_code.connections import ConnectionFailed, Mock
 from meet_your_code.state import PlanError
 
@@ -49,7 +49,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
 
     def do_GET(self):
-        """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, `/latest.json`, `/events`, and allowlisted static assets."""
+        """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, `/latest.json`, `/settings.json`, `/events`, and allowlisted static assets."""
         # The request line as sent: self.path has leading slashes folded away.
         path = self.requestline.split()[1].partition("?")[0]
         if path == "/overview.json":
@@ -68,6 +68,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.progress()
         if path == "/latest.json":
             return self.latest()
+        if path == "/settings.json":
+            return self.settings()
         if path == "/events":
             if self.server.hub is None:
                 return self.send_error(404)
@@ -81,10 +83,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(file.read_bytes())
 
     def do_POST(self):
-        """Handle POST `/teacher` (explanations and Teach-Back), POST `/lesson-log` (a merge question's answer or skip), POST `/latest.json` (a lesson tab closing) and POST `/taught` (a lesson shown)."""
+        """Handle POST `/teacher` (explanations and Teach-Back), POST `/lesson-log` (a merge question's answer or skip), POST `/latest.json` (a lesson tab closing), POST `/taught` (a lesson shown), POST `/settings` (how lessons reach you) and POST `/reminder` (a reminder opened or snoozed)."""
         path = self.requestline.split()[1].partition("?")[0]
         if path == "/latest.json":
             return self.latest()
+        if path == "/settings":
+            return self.settings()
+        if path == "/reminder":
+            return self.reminder()
         if path == "/lesson-log" and self.server.teach_packet is not None:
             return self.lesson_log()
         if path == "/taught":
@@ -291,9 +297,58 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._write_json(500, {"error": f"could not read {latest}: {exc}"})
         try:
             polled.touch()
+            # How insistent the tab is about it, and what it says (#9356), read at each ask so a change applies at once.
+            told = insist.read(self.server.settings_dir)
+            shown = {**told, "words": insist.WORDINGS[told["wording"]],
+                     "reminder": insist.waiting(self.server.lesson_dir, self.server.settings_dir)}
         except OSError as exc:
-            return self._write_json(500, {"error": f"could not note this tab in {polled}: {exc}"})
-        return self._write_json(200, {"from": start, "to": end, **({"review": review[0]} if review else {})})
+            return self._write_json(500, {"error": f"could not note this tab or read its settings: {exc}"})
+        # A scheduled session (#9351) is named apart from the saved "review" setting insist.read gives.
+        return self._write_json(200, {"from": start, "to": end, **shown, **({"session": review[0]} if review else {})})
+
+    def settings(self):
+        """GET: how lessons reach you here (#9356): lessons.settings. POST `{"preset"}`, `{"insistence"}` or
+        `{"wording"}` (or several): turn lessons on with them, as `lessons on` does, and answer the settings now in
+        force with what was done (`said`); 400 with the reason when it was refused."""
+        if self.server.lesson_dir is None:
+            return self.send_error(404)
+        root = self.server.git["root"]
+        said = None
+        if self.command == "POST":
+            data = self._read_json()
+            if data is None:
+                return
+            asked = {name: data.get(name) for name in ("preset", *insist.FIELDS) if isinstance(data.get(name), str)}
+            if not asked:
+                return self._write_json(400, {"error": "nothing to change was sent"})
+            try:
+                said = lessons.choose(root, asked)
+            except lessons.Refused as exc:
+                return self._write_json(400, {"error": str(exc)})
+            except OSError as exc:
+                return self._write_json(500, {"error": f"could not save the settings: {exc}"})
+        try:
+            found = lessons.settings(root)
+        except OSError as exc:
+            return self._write_json(500, {"error": f"could not read the settings: {exc}"})
+        return self._write_json(200, {**found, "said": said, "choices": insist.choices()})
+
+    def reminder(self):
+        """POST `{"action": "seen"|"later", "from", "to"}`: the lesson tab's reminder was opened or snoozed (#9356),
+        so it ends; a newer lesson's reminder stays. Answers whether one ended."""
+        if self.server.lesson_dir is None:
+            return self.send_error(404)
+        data = self._read_json()
+        if data is None:
+            return
+        try:
+            ended = insist.dismiss(self.server.git["root"], self.server.lesson_dir, data.get("from"), data.get("to"),
+                                   data.get("action"), lessons.saved_threshold(self.server.settings_dir))
+        except ValueError as exc:
+            return self._write_json(400, {"error": str(exc)})
+        except OSError as exc:
+            return self._write_json(500, {"error": f"could not end the reminder: {exc}"})
+        return self._write_json(200, {"ended": ended})
 
     def events(self):
         """Stream newer state messages from the hub as Server-Sent Events with periodic keep-alives."""
@@ -339,7 +394,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.teach_packet = None
         self.teach_json = None
         self.teacher_connection = None
-        self.overview = self.git = self.lesson_dir = None
+        self.overview = self.git = self.lesson_dir = self.settings_dir = None
 
     def _start(self, port):
         """Verify all static page assets exist, refuse port 80, and bind the server to 127.0.0.1."""
@@ -389,3 +444,5 @@ class OverviewServer(Server):
         # Where `lessons open` records the newest range and /latest.json notes when a lesson tab last asked.
         git_dir = git and "error" not in git and lessons._git(git["root"], "rev-parse", "--absolute-git-dir")
         self.lesson_dir = git_dir or None
+        # Where the repository's lesson settings are saved (#9356), shared by its worktrees.
+        self.settings_dir = self.lesson_dir and lessons._common_dir(git["root"])

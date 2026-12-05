@@ -1721,6 +1721,27 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
   });
 
   draw();
+  return draw;
+}
+
+/** Note the lesson on show as taught (#9349) once it is in view: now, or when a hidden tab is next looked at, unless
+ * a newer lesson has replaced it by then (`root` left the page). A failed note is said on the page, via `redraw`. */
+export function noteTaught(root, changes, redraw, post = postTaught, doc = globalThis.document) {
+  const note = async () => {
+    if (root.isConnected === false) return;
+    const reply = await post({ from: changes.from, to: changes.to });
+    if (reply?.error) {
+      changes.recorded = reply;
+      redraw();
+    }
+  };
+  if (!doc?.hidden) return note();
+  const seen = () => {
+    if (doc.hidden) return;
+    doc.removeEventListener("visibilitychange", seen);
+    note();
+  };
+  doc.addEventListener("visibilitychange", seen);
 }
 
 // The questions packet, undefined when this server has none (404), or {error} when loading it failed.
@@ -1783,10 +1804,11 @@ export async function boot(root, search = globalThis.location?.search) {
     }
     const teach = await loadTeach();
     const changes = await loadChanges(search);
-    // A lesson that shows new parts is noted as taught, so the next lesson marks them taught (#9349).
-    if (changes && !changes.error && newParts(changes).length) changes.recorded = await postTaught({ from: changes.from, to: changes.to });
-    createApp(root, data, teach, postTeacher, modeStore, changes, postLessonLog, loadLearning);
-    return { root, ok: !teach?.error && !changes?.error };
+    const redraw = createApp(root, data, teach, postTeacher, modeStore, changes, postLessonLog, loadLearning);
+    const ok = !teach?.error && !changes?.error;
+    // A lesson drawn whole that shows new parts is noted as taught once seen, so the next one marks them (#9349).
+    if (ok && changes && newParts(changes).length) noteTaught(root, changes, redraw);
+    return { root, ok };
   } catch (err) {
     root.innerHTML = `<div class="ov-error">Could not load project overview: ${esc(err?.message || err)}</div>`;
     return { root, ok: false };

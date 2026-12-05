@@ -32,6 +32,7 @@ import {
   renderLearning,
   LOGGED_NOTE,
   mergeLesson,
+  noteTaught,
   postLessonLog,
   renderChanges,
   renderComponentLesson,
@@ -677,6 +678,45 @@ test("a part already taught is marked taught, not counted or asked about as new"
   // A failed note is said, so the next lesson teaching it again is no surprise.
   const failed = renderChanges(mergeChanges({ recorded: { error: "disk <full>" } }), data);
   assert.ok(failed.includes("Could not note what this lesson taught, so the next one may teach it again: disk &lt;full&gt;"));
+});
+
+test("a lesson is noted as taught only once it is seen, and not when a newer one replaced it first", async () => {
+  const doc = () => {
+    const listeners = new Set();
+    return {
+      hidden: true,
+      addEventListener: (_, f) => listeners.add(f),
+      removeEventListener: (_, f) => listeners.delete(f),
+      show(hidden = false) {
+        this.hidden = hidden;
+        for (const f of [...listeners]) f();
+      },
+    };
+  };
+  const tick = () => new Promise((ok) => setImmediate(ok));
+  const sent = [];
+  const post = async (body) => (sent.push(body), { taught: [] });
+  // A hidden tab: nothing until it is looked at, then once.
+  const hidden = doc();
+  noteTaught({ isConnected: true }, mergeChanges(), () => {}, post, hidden);
+  await tick();
+  assert.deepEqual(sent, []);
+  hidden.show(true); // still hidden
+  hidden.show();
+  hidden.show();
+  await tick();
+  assert.deepEqual(sent, [{ from: FROM, to: TO }]);
+  // Replaced by a newer lesson before it was seen: never noted.
+  const replaced = doc();
+  noteTaught({ isConnected: false }, mergeChanges(), () => {}, post, replaced);
+  replaced.show();
+  await tick();
+  assert.equal(sent.length, 1);
+  // In view: noted at once; a refusal is kept and the page redrawn to say it.
+  const changes = mergeChanges();
+  let redrawn = 0;
+  await noteTaught({ isConnected: true }, changes, () => redrawn++, async () => ({ error: "disk full" }), { hidden: false });
+  assert.deepEqual([changes.recorded.error, redrawn], ["disk full", 1]);
 });
 
 test("skipping posts once, with the merge's range, and the page says Skipped", async () => {

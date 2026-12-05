@@ -43,7 +43,8 @@ class RecordTest(TaughtCase):
         self.assertEqual(taught.record(self.snap, self.payload, self.start, self.end), {"taught": ALL})
         self.assertEqual(taught.record(self.snap, self.payload, self.start, self.end), {"taught": ALL})  # shown again
         [line] = self.lines()
-        self.assertEqual(set(line), {"date", "repo", "from", "to", "parts"})
+        self.assertEqual(set(line), {"date", "repo", "from", "to", "parts", "shapes"})
+        self.assertEqual(sorted(line["shapes"]), sorted(ALL))
         self.assertEqual((line["repo"], line["from"], line["to"], line["parts"]), (str(self.root.resolve()), self.start, self.end, ALL))
         self.assertEqual((self.home / "taught.jsonl").stat().st_mode & 0o777, 0o600)
 
@@ -84,19 +85,28 @@ class ChangedSinceTaughtTest(TaughtCase):
         self.assertEqual(self.marked(snap, payload, self.end, merged), {"component:python:beta": saved})
 
     def test_a_commit_git_no_longer_has_or_another_repository_counts_as_not_taught(self):
+        second, snap, payload = self.change("beta.py", "from helpers import shared\n\ndef main():\n    return shared() + 7\n", "feat: Seven")
+        shapes = {taught.part_id(p): taught.shape(p) for p in changes.parts(payload)}
         gone = "0" * 40
-        self.home.mkdir(parents=True)
         lines = [
-            {"date": "x", "repo": str(self.root.resolve()), "from": gone, "to": gone, "parts": ["component:python:alpha"]},
-            {"date": "x", "repo": "/elsewhere", "from": self.start, "to": self.start, "parts": ["component:python:beta"]},
+            {"date": "x", "repo": str(self.root.resolve()), "from": gone, "to": gone, "parts": ["component:python:alpha"], "shapes": shapes},
+            {"date": "x", "repo": "/elsewhere", "from": self.end, "to": second, "parts": ["component:python:beta"], "shapes": shapes},
             "not a record",
         ]
+        self.home.mkdir(parents=True)
         (self.home / "taught.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n{broken\n")
+        self.assertEqual(self.marked(snap, payload, self.end, second), {"component:python:beta": None})
+        self.assertIsNone(self.marked(snap, payload, self.start, second)["component:python:alpha"])
+
+    def test_a_name_that_now_means_other_code_is_taught_again(self):
+        # Both commands taught, then swapped in the manifest: each name now runs the other file, unchanged since.
         second, snap, payload = self.change("beta.py", "from helpers import shared\n\ndef main():\n    return shared() + 7\n", "feat: Seven")
-        found = self.marked(snap, payload, self.end, second)
-        self.assertEqual(found, {"component:python:beta": None})
-        found = self.marked(snap, payload, self.start, second)
-        self.assertIsNone(found["component:python:alpha"])
+        taught.record(snap, payload, self.start, second)
+        swapped = '[project]\nname = "demo"\n[project.scripts]\nalpha = "beta:main"\nbeta = "alpha:main"\n'
+        third, snap, payload = self.change("pyproject.toml", swapped, "chore: Swap the commands")
+        found = self.marked(snap, payload, self.start, third)
+        self.assertEqual((found["component:python:alpha"], found["component:python:beta"]), (None, None))
+        self.assertEqual(found["shared:python:helpers.py"], second, "an unchanged part is still marked")
 
 
 class TaughtServerTest(TaughtCase):

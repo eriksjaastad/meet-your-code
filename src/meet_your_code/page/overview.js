@@ -121,8 +121,9 @@ function notice(title, items, role = "status") {
     : "";
 }
 
-/** Render the project overview header with counts and compact notices for any unread, skipped, or unproven items. */
-export function renderHeader(data) {
+/** Render the project overview header with counts and compact notices for any unread, skipped, or unproven items;
+ * with `learnable`, a link to the "Am I learning?" view (#9328). */
+export function renderHeader(data, learnable = false) {
   const found = sections(data);
   const boxes = data?.boxes && typeof data.boxes === "object" ? data.boxes : {};
   const comps = found.reduce((n, s) => n + list(s.info.components).length, 0);
@@ -153,6 +154,7 @@ export function renderHeader(data) {
       <div class="ov-title-row">
         <h1 class="ov-title">${esc(data?.project || "Project")}</h1>
         <span class="ov-lang-tag">${esc(found.map((s) => s.label).join(" + ") || "No components")}</span>
+        ${learnable ? `<button type="button" class="ov-back-btn ov-learning-link" data-action="open-learning">${esc(LEARNING_TITLE)}</button>` : ""}
       </div>
       <p class="ov-summary">${esc(summary.join(" · "))}</p>
       ${notices ? `<div class="ov-notices-row">${notices}</div>` : ""}
@@ -1354,8 +1356,132 @@ export function initialState(data, section = sections(data)[0]?.key ?? null) {
   return { section, tab: null, component: null, shared: null, pair: null, file: null, question: null, mode: "vibe" };
 }
 
-/** Render the full project overview HTML (header, main drill-down view, questions rail, and packages sidebar). */
-export function renderOverview(data, state = initialState(data), teach = undefined, lit = new Set(), talk = {}, changes = undefined, merge = {}) {
+export const LEARNING_TITLE = "Am I learning?";
+export const NO_LESSONS = "No lessons yet: they start after your next merge.";
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+// Validated with the dataviz palette checker (CVD and normal-vision separation); the table carries every number.
+const OUTCOME_FILL = { answered: "#2f5fb3", skipped: "#d9a62e" };
+const COACH_FILL = { named: "#3f9a6b", missed: "#d9a62e" };
+
+const count = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
+
+// "Nov 30" for the week starting "2026-11-30", or the text as sent when it is not a date.
+function weekLabel(week) {
+  const m = /^\d{4}-(\d\d)-(\d\d)$/.exec(String(week));
+  return m && MONTHS[Number(m[1]) - 1] ? `${MONTHS[Number(m[1]) - 1]} ${Number(m[2])}` : String(week ?? "");
+}
+
+// One stacked bar per week: `rows` as [label, [[key, value, title], ...], top label], scaled to the tallest.
+function stackedBars(rows, fills, aria) {
+  const step = 56;
+  const width = Math.max(240, 24 + rows.length * step);
+  const plot = 120;
+  const top = 18;
+  const max = Math.max(...rows.map(([, segs]) => segs.reduce((n, [, v]) => n + v, 0)), 0) || 1;
+  const bars = rows
+    .map(([label, segs, total], i) => {
+      const x = 20 + i * step;
+      let y = top + plot;
+      const rects = segs
+        .filter(([, v]) => v > 0)
+        .map(([key, v, title]) => {
+          const h = Math.max(2, (v / max) * plot - 2); // a 2px gap between stacked segments
+          y -= h + 2;
+          return `<rect x="${x}" y="${y.toFixed(1)}" width="28" height="${h.toFixed(1)}" rx="3" fill="${fills[key]}"><title>${esc(title)}</title></rect>`;
+        })
+        .join("");
+      return `${rects}<text x="${x + 14}" y="${(y - 5).toFixed(1)}" text-anchor="middle" class="ov-chart-num">${esc(total)}</text>
+        <text x="${x + 14}" y="${top + plot + 16}" text-anchor="middle" class="ov-chart-label">${esc(label)}</text>`;
+    })
+    .join("");
+  return `<svg class="ov-chart" viewBox="0 0 ${width} ${top + plot + 24}" width="${width}" role="img" aria-label="${esc(aria)}">
+    <line x1="12" x2="${width - 4}" y1="${top + plot}" y2="${top + plot}" class="ov-chart-axis"/>${bars}</svg>`;
+}
+
+function legend(fills, labels) {
+  return `<div class="ov-chart-legend">${Object.keys(fills)
+    .map((key) => `<span><i style="background:${fills[key]}"></i>${esc(labels[key])}</span>`)
+    .join("")}</div>`;
+}
+
+const perAnswer = (n, coached) => (coached ? Math.round((n / coached) * 10) / 10 : 0);
+
+/** The "Am I learning?" view (#9328) from `/learning.json`: this project's lessons per week, answered vs skipped,
+ * the facts named and missed per answered lesson, the parts never asked about, and the total across projects. */
+export function renderLearning(found) {
+  const head = `<div class="ov-breadcrumb"><button type="button" class="ov-back-btn" data-action="close-learning">&larr; Back</button></div>
+    <h2 class="ov-section-head">${esc(LEARNING_TITLE)}</h2>
+    <p class="ov-card-meta">From the learning log on this computer: one line per merge question, answered or skipped. Nothing leaves this computer.</p>`;
+  const wrap = (body) => `<section class="ov-learning" aria-label="${esc(LEARNING_TITLE)}">${head}${body}</section>`;
+  if (!found || found.pending) return wrap(`<p class="ov-card-meta" role="status">Reading the log…</p>`);
+  if (found.error) return wrap(`<p class="ov-error" role="alert">Could not show it: ${esc(found.error)}</p>`);
+  const weeks = list(found.weeks).filter((w) => w && typeof w === "object");
+  const shown = count(found.shown);
+  const answered = weeks.reduce((n, w) => n + count(w.answered), 0);
+  const skipped = weeks.reduce((n, w) => n + count(w.skipped), 0);
+  const project = typeof found.repo === "string" ? ` <span class="mono ov-path">${esc(found.repo)}</span>` : "";
+  let body;
+  if (!shown) {
+    body = `<p class="ov-empty">${esc(NO_LESSONS)}</p>`;
+  } else {
+    const label = (w) => weekLabel(w.week);
+    const lessons = stackedBars(
+      weeks.map((w) => [label(w), [
+        ["answered", count(w.answered), `Week of ${label(w)}: ${count(w.answered)} answered`],
+        ["skipped", count(w.skipped), `Week of ${label(w)}: ${count(w.skipped)} skipped`],
+      ], count(w.shown)]),
+      OUTCOME_FILL,
+      "Lessons per week, answered and skipped"
+    );
+    const coached = weeks.filter((w) => count(w.coached));
+    const coaching = coached.length
+      ? stackedBars(
+          coached.map((w) => {
+            const c = count(w.coached);
+            const seg = (key) => [key, perAnswer(count(w[key]), c), `Week of ${label(w)}: ${perAnswer(count(w[key]), c)} ${key} per answer (${plural(c, "answer", "answers")})`];
+            return [label(w), [seg("named"), seg("missed")], perAnswer(count(w.named), c)];
+          }),
+          COACH_FILL,
+          "Facts named and missed per answered lesson, by week"
+        ) + legend(COACH_FILL, { named: "Named", missed: "Missed" })
+      : `<p class="ov-card-meta">No coached answers yet: skipped questions have no coaching.</p>`;
+    const rows = weeks
+      .map((w) => {
+        const c = count(w.coached);
+        const cell = (key) => (c ? perAnswer(count(w[key]), c) : "–");
+        return `<tr><th scope="row">${esc(label(w))}</th><td>${count(w.shown)}</td><td>${count(w.answered)}</td><td>${count(w.skipped)}</td><td>${cell("named")}</td><td>${cell("missed")}</td></tr>`;
+      })
+      .join("");
+    body = `<p class="ov-learning-total"><strong>${esc(plural(shown, "lesson", "lessons"))}</strong> in this project: ${answered} answered, ${skipped} skipped.</p>
+      <h3 class="ov-changes-sub">Lessons per week</h3>${lessons}${legend(OUTCOME_FILL, { answered: "Answered", skipped: "Skipped" })}
+      <h3 class="ov-changes-sub">Coaching on your answers</h3>
+      <p class="ov-card-meta">Facts from the code your answer named and missed, per answered lesson. The offline check counts them; it does not judge right or wrong. The number over each bar is facts named.</p>${coaching}
+      <div class="ov-table-wrap"><table class="ov-learning-table"><caption>Each week, starting Monday</caption>
+        <thead><tr><th scope="col">Week of</th><th scope="col">Shown</th><th scope="col">Answered</th><th scope="col">Skipped</th><th scope="col">Named per answer</th><th scope="col">Missed per answer</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
+  }
+  const never = list(found.never_asked).filter((p) => typeof p?.name === "string");
+  const both = new Set(never.map((p) => p.language)).size > 1;
+  const neverHtml = never.length
+    ? `<ul class="ov-changes-files">${never
+        .map((p) => `<li><span${p.kind === "shared" ? ' class="mono"' : ""}>${esc(p.name)}</span>${
+          p.kind === "shared" ? ` <span class="ov-kind-badge ov-kind-shared">shared</span>` : ""
+        }${both ? ` <span class="ov-card-meta">(${esc(LANGUAGE_LABELS[p.language] || p.language)})</span>` : ""}</li>`)
+        .join("")}</ul>`
+    : `<p class="ov-card-meta">Every part has been asked about at least once.</p>`;
+  const all = found.all_repos && typeof found.all_repos === "object" ? found.all_repos : {};
+  const passed = count(found.passed_over);
+  return wrap(`${body}
+    <h3 class="ov-changes-sub">Parts never asked about (${never.length} of ${count(found.parts)})</h3>${neverHtml}
+    <p class="ov-card-meta">This project:${project || " not a git repository, so no lessons are logged for it"}.</p>
+    <p class="ov-card-meta">Across all your projects: ${esc(plural(count(all.shown), "lesson", "lessons"))}, ${count(all.answered)} answered, in ${esc(plural(count(all.repos), "project", "projects"))}.</p>
+    ${passed ? `<p class="ov-card-meta">${esc(plural(passed, "line", "lines"))} in the log could not be read and ${passed === 1 ? "was" : "were"} left out.</p>` : ""}`);
+}
+
+/** Render the full project overview HTML (header, main drill-down view, questions rail, and packages sidebar).
+ * `learning` is undefined where there is no learning log (/try/), else the "Am I learning?" view's state. */
+export function renderOverview(data, state = initialState(data), teach = undefined, lit = new Set(), talk = {}, changes = undefined, merge = {}, learning = undefined) {
+  if (learning?.open) return `${renderHeader(data, true)}${renderLearning(learning.found)}`;
   const marked = new Set([...lit].map((id) => esc(id)));
   // The merge's lesson leads the first screen, above the questions at every width (#9326).
   const home = !state?.question && !state?.component && !state?.shared && !state?.tab;
@@ -1365,7 +1491,7 @@ export function renderOverview(data, state = initialState(data), teach = undefin
     state?.question ? ' data-question-open="true"' : "",
   ].join("");
   return light(`
-    ${renderHeader(data)}
+    ${renderHeader(data, learning !== undefined)}
     ${home ? renderChanges(changes, data, teach, merge) : ""}
     <div class="ov-layout"${layoutAttrs}>
       <main class="ov-main">${renderMain(data, state, teach, talk, changes)}</main>
@@ -1418,13 +1544,15 @@ async function postJson(path, body) {
 }
 
 /** Mount the interactive overview page into DOM element `root` and wire click navigation over `data`. */
-export function createApp(root, data, teach = undefined, post = postTeacher, modes = modeStore, changes = undefined, postLog = postLessonLog) {
+export function createApp(root, data, teach = undefined, post = postTeacher, modes = modeStore, changes = undefined, postLog = postLessonLog, learn = undefined) {
   let state = { ...initialState(data), mode: modes.get() };
   let lit = new Set(); // stays lit after Back, so the boxes are still marked while walking the components
   const talk = {}; // per question: chosen style, typed text, latest lesson and check
 
   let shown = null; // the question or component lesson whose form is on the page now
   let merge = {}; // the merge's one question (#9327): typed text, pending, error, then how it went
+  // The "Am I learning?" view (#9328): undefined without a log to read (/try/), else whether it is open and what it read.
+  let learning = learn ? {} : undefined;
 
   const field = (name) => root.querySelector?.(`[name="${name}"]`)?.value;
 
@@ -1439,7 +1567,7 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
 
   function draw() {
     save();
-    root.innerHTML = renderOverview(data, state, teach, lit, talk, changes, merge);
+    root.innerHTML = renderOverview(data, state, teach, lit, talk, changes, merge, learning);
     shown = state.question || lessonId(state);
   }
 
@@ -1507,6 +1635,22 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
         return;
       }
       ask(value("data-question"), "check", { action: "teach_back", student_text: text });
+      return;
+    }
+    if (action === "open-learning" && learning && !learning.open) {
+      // Read afresh each time, so a merge question answered in this tab is counted.
+      learning = { open: true, found: { pending: true } };
+      draw();
+      learn().then((found) => {
+        if (learning?.open) learning = { open: true, found };
+        draw();
+      });
+      root.scrollIntoView?.({ block: "start" });
+      return;
+    }
+    if (action === "close-learning") {
+      learning = {};
+      draw();
       return;
     }
     if (action === "merge-skip") {
@@ -1584,8 +1728,18 @@ export async function loadChanges(search, fetchFn = fetch) {
   const from = query.get("from");
   const to = query.get("to");
   if (!from || !to) return undefined;
+  return getJson(`/changes.json?${new URLSearchParams({ from, to })}`, fetchFn);
+}
+
+/** The "Am I learning?" view's facts from `/learning.json` (#9328), or {error} with the server's reason. */
+export function loadLearning(fetchFn = fetch) {
+  return getJson("/learning.json", fetchFn);
+}
+
+// GET `path` as JSON: its object, or {error} with the server's reason.
+async function getJson(path, fetchFn) {
   try {
-    const response = await fetchFn(`/changes.json?${new URLSearchParams({ from, to })}`, { cache: "no-store" });
+    const response = await fetchFn(path, { cache: "no-store" });
     const said = await response.json().catch(() => null);
     if (!response.ok) return { error: typeof said?.error === "string" && said.error ? said.error : `Server returned HTTP ${response.status}` };
     return said && typeof said === "object" ? said : { error: "the server sent no answer" };
@@ -1605,7 +1759,7 @@ export async function boot(root) {
     if (data?.project && typeof document !== "undefined") {
       document.title = `Meet Your Code — ${data.project}`;
     }
-    createApp(root, data, await loadTeach(), postTeacher, modeStore, await loadChanges(globalThis.location?.search));
+    createApp(root, data, await loadTeach(), postTeacher, modeStore, await loadChanges(globalThis.location?.search), postLessonLog, loadLearning);
   } catch (err) {
     root.innerHTML = `<div class="ov-error">Could not load project overview: ${esc(err?.message || err)}</div>`;
   }

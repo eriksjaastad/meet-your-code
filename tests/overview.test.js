@@ -26,6 +26,10 @@ import {
   initialState,
   lessonId,
   loadChanges,
+  loadLearning,
+  LEARNING_TITLE,
+  NO_LESSONS,
+  renderLearning,
   LOGGED_NOTE,
   mergeLesson,
   postLessonLog,
@@ -711,6 +715,89 @@ test("postLessonLog keeps the server's fields on a refusal", async () => {
   } finally {
     globalThis.fetch = real;
   }
+});
+
+function sampleLearning() {
+  return {
+    repo: "/r/<mine>",
+    shown: 6,
+    weeks: [
+      { week: "2026-11-16", shown: 3, answered: 2, skipped: 1, coached: 2, named: 3, missed: 4 },
+      { week: "2026-11-23", shown: 1, answered: 0, skipped: 1, coached: 0, named: 0, missed: 0 },
+      { week: "2026-11-30", shown: 2, answered: 2, skipped: 0, coached: 1, named: 3, missed: 0 },
+    ],
+    parts: 4,
+    never_asked: [
+      { kind: "component", language: "javascript", name: "<go>" },
+      { kind: "shared", language: "python", name: "helpers.py" },
+    ],
+    all_repos: { shown: 7, answered: 5, repos: 2 },
+    passed_over: 4,
+  };
+}
+
+test("Am I learning? shows this project's weeks, coaching per answer, parts never asked and the total", () => {
+  const html = renderLearning(sampleLearning());
+  assert.ok(html.includes(`aria-label="${LEARNING_TITLE}"`));
+  assert.ok(html.includes("<strong>6 lessons</strong> in this project: 4 answered, 2 skipped."));
+  assert.equal((html.match(/<tr><th scope="row">/g) || []).length, 3, "one table row per week");
+  assert.ok(html.includes('<th scope="row">Nov 16</th><td>3</td><td>2</td><td>1</td><td>1.5</td><td>2</td></tr>'), "per answered lesson");
+  assert.ok(html.includes('<th scope="row">Nov 23</th><td>1</td><td>0</td><td>1</td><td>–</td><td>–</td></tr>'), "a week of skips has no coaching");
+  assert.ok(html.includes("<title>Week of Nov 16: 2 answered</title>"), "each bar says what it is on hover");
+  assert.ok(html.includes("<title>Week of Nov 30: 3 named per answer (1 answer)</title>"));
+  assert.ok(html.includes("it does not judge right or wrong"), "the offline check's counts are not called scores");
+  assert.equal(/right per answer|wrong per answer/i.test(html), false);
+  assert.equal((html.match(/<svg class="ov-chart"/g) || []).length, 2);
+  assert.ok(html.includes("Parts never asked about (2 of 4)"));
+  assert.ok(html.includes("&lt;go&gt;"), "names escaped");
+  assert.ok(html.includes("(JavaScript / TypeScript)"), "the language, when both have parts never asked");
+  assert.ok(html.includes("/r/&lt;mine&gt;"));
+  assert.ok(html.includes("Across all your projects: 7 lessons, 5 answered, in 2 projects."));
+  assert.ok(html.includes("4 lines in the log could not be read and were left out."));
+  assert.equal(html.includes(NO_LESSONS), false);
+});
+
+test("Am I learning? with no lessons says so plainly; a failed read says why", () => {
+  const empty = renderLearning({ repo: "/r", shown: 0, weeks: [], parts: 1, never_asked: [{ kind: "component", language: "python", name: "a" }], all_repos: { shown: 0, answered: 0, repos: 0 }, passed_over: 0 });
+  assert.ok(empty.includes(`<p class="ov-empty">${esc(NO_LESSONS)}</p>`));
+  assert.equal(empty.includes("<svg"), false);
+  assert.equal(empty.includes("<table"), false);
+  assert.ok(empty.includes("Parts never asked about (1 of 1)"));
+  assert.equal(empty.includes("could not be read"), false);
+  assert.ok(renderLearning({ ...sampleLearning(), repo: null }).includes("not a git repository"));
+  const failed = renderLearning({ error: "could not read the learning log: <x>" });
+  assert.ok(failed.includes('role="alert">Could not show it: could not read the learning log: &lt;x&gt;'));
+  const garbled = renderLearning({ shown: "6", weeks: "x", never_asked: [null, { name: 3 }], all_repos: null, passed_over: -1 });
+  assert.ok(garbled.includes(NO_LESSONS), "fields of the wrong type are read as nothing, never thrown on");
+});
+
+test("the header opens Am I learning? where there is a log, reading it afresh; /try/ has no button", async () => {
+  const data = samplePythonData();
+  assert.equal(renderOverview(data).includes('data-action="open-learning"'), false, "no log to read (/try/)");
+  const { root, click } = fakeRoot();
+  const replies = [{ ...sampleLearning(), shown: 0, weeks: [] }, sampleLearning()];
+  let asked = 0;
+  createApp(root, data, undefined, async () => ({}), { get: () => "vibe", set() {} }, undefined, postLessonLog, async () => (asked++, replies.shift()));
+  assert.ok(root.innerHTML.includes('data-action="open-learning"'));
+  click({ "data-action": "open-learning" });
+  assert.ok(root.innerHTML.includes("Reading the log…"));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(root.innerHTML.includes(NO_LESSONS));
+  assert.equal(root.innerHTML.includes("ov-layout"), false, "the view stands alone below the header");
+  click({ "data-action": "close-learning" });
+  assert.ok(root.innerHTML.includes("ov-layout"));
+  click({ "data-action": "open-learning" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(asked, 2);
+  assert.ok(root.innerHTML.includes("<strong>6 lessons</strong>"));
+});
+
+test("loadLearning reads /learning.json and keeps the server's reason on a failure", async () => {
+  const sent = [];
+  const ok = await loadLearning(async (url) => (sent.push(url), { ok: true, json: async () => ({ shown: 0 }) }));
+  assert.deepEqual([sent, ok], [["/learning.json"], { shown: 0 }]);
+  assert.deepEqual(await loadLearning(async () => ({ ok: false, status: 500, json: async () => ({ error: "no log" }) })), { error: "no log" });
+  assert.deepEqual(await loadLearning(async () => { throw new Error("down"); }), { error: "down" });
 });
 
 test("a JavaScript component's lesson is found under its own language", () => {
@@ -1561,6 +1648,16 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
       assert.equal(await page.locator("#ov-teach-back").count(), 1);
       const sideways = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       assert.equal(sideways, 0, `no horizontal scroll at ${width}px`);
+      // Am I learning? (#9328): the answer above, read back from the log by the header's button.
+      await page.locator('[data-action="open-learning"]').click();
+      const learning = page.locator(".ov-learning");
+      await learning.locator(".ov-learning-total").waitFor();
+      assert.equal(await learning.locator(".ov-learning-total").innerText(), "1 lesson in this project: 1 answered, 0 skipped.");
+      assert.deepEqual(await learning.locator(".ov-changes-files li").allInnerTexts(), ["b"], "the part never asked about");
+      assert.equal(await learning.locator("svg.ov-chart").count(), 2);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0);
+      await learning.locator('[data-action="close-learning"]').click();
+      await lesson.waitFor(); // back where it was opened from
       // The same page without the range is the plain overview.
       await page.goto(await address);
       await page.locator(".ov-grid").first().waitFor();

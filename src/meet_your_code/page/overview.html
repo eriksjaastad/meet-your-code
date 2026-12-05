@@ -1059,6 +1059,88 @@
       font-size: 14px;
     }
 
+    /* Am I learning? (#9328): charts shrink to the page's width; the table scrolls inside its own box on a phone */
+    .ov-learning-link {
+      margin-left: auto;
+    }
+
+    .ov-learning-total {
+      font-size: 17px;
+      color: var(--ink);
+    }
+
+    .ov-chart {
+      display: block;
+      max-width: 100%;
+      height: auto;
+      overflow: visible;
+    }
+
+    .ov-chart-axis {
+      stroke: var(--rule-strong);
+      stroke-width: 1;
+    }
+
+    .ov-chart-num,
+    .ov-chart-label {
+      font-size: 12px;
+      fill: var(--ink-muted);
+    }
+
+    .ov-chart-num {
+      font-weight: 700;
+      fill: var(--ink);
+    }
+
+    .ov-chart-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin: 6px 0 4px;
+      font-size: 14px;
+      color: var(--ink-muted);
+    }
+
+    .ov-chart-legend i {
+      display: inline-block;
+      width: 12px;
+      height: 12px;
+      margin-right: 6px;
+      border-radius: 3px;
+      vertical-align: -1px;
+    }
+
+    .ov-table-wrap {
+      overflow-x: auto;
+      margin: 16px 0 4px;
+    }
+
+    .ov-learning-table {
+      border-collapse: collapse;
+      font-size: 14px;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ov-learning-table caption {
+      text-align: left;
+      color: var(--ink-muted);
+      padding-bottom: 6px;
+    }
+
+    .ov-learning-table th,
+    .ov-learning-table td {
+      padding: 5px 12px 5px 0;
+      border-bottom: 1px solid var(--rule);
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .ov-learning-table th[scope="row"],
+    .ov-learning-table thead th:first-child {
+      text-align: left;
+    }
+
     .ov-merge-question {
       grid-template-columns: 1fr;
       margin: 18px 0 0;

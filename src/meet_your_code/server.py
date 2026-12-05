@@ -21,7 +21,7 @@ MAX_POST_BYTES = 64_000
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/teacher` and `/lesson-log` on localhost."""
+    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/teacher` and `/lesson-log` on localhost."""
 
     def _write_json(self, status: int, body: dict | bytes) -> None:
         """Write a JSON response with `status` and `Content-Type: application/json; charset=utf-8`."""
@@ -32,7 +32,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        """Route GET requests for `/overview.json`, `/teach.json`, `/events`, and allowlisted static assets."""
+        """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/events`, and allowlisted static assets."""
         # The request line as sent: self.path has leading slashes folded away.
         path = self.requestline.split()[1].partition("?")[0]
         if path == "/overview.json":
@@ -45,6 +45,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._write_json(200, self.server.teach_json)
         if path == "/changes.json":
             return self.changes()
+        if path == "/learning.json":
+            return self.learning()
         if path == "/events":
             if self.server.hub is None:
                 return self.send_error(404)
@@ -172,6 +174,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         found.update({"from": start, "to": end, "asked": asked})
         return self._write_json(200, found)
 
+    def learning(self):
+        """The "Am I learning?" view's facts (#9328): this repository's lines in the learning log, by week, and
+        its part lessons never asked about. Read from the log on this computer and the overview alone."""
+        if self.server.teach_packet is None:
+            return self.send_error(404)
+        snap = self.server.git
+        if snap is not None and "error" in snap:  # git could not say which repository this is: not an empty history
+            return self._write_json(500, {"error": f"could not read this folder's git repository: {snap['error']}"})
+        root = None if snap is None else Path(snap["root"]).resolve()
+        try:
+            found = learning.summary(root, self.server.teach_packet.get("lessons") or [])
+        except OSError as exc:
+            return self._write_json(500, {"error": f"could not read the learning log: {exc}"})
+        return self._write_json(200, found)
+
     def events(self):
         """Stream newer state messages from the hub as Server-Sent Events with periodic keep-alives."""
         self.send_response(200)
@@ -238,7 +255,7 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 class OverviewServer(Server):
-    """Serve the component overview page, `/overview.json`, `/teach.json`, `/changes.json`, and POST `/teacher` and `/lesson-log` on localhost only."""
+    """Serve the component overview page, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, and POST `/teacher` and `/lesson-log` on localhost only."""
 
     def __init__(self, port, payload, teach_packet=None, teacher_connection=None, git=None):
         self.files = {

@@ -4,13 +4,14 @@ Each line is a JSON object: when, which repository, the merge's two commits, the
 the outcome, and for an answer the words typed and how many facts the coaching counted right,
 missed and wrong. Never code text or file contents: the coaching's own text names code, so only
 its counts are kept. `~/.meet-your-code/learning-log.jsonl`, or under MEET_YOUR_CODE_HOME.
+`summary` reads it back for the "Am I learning?" view (#9328).
 """
 
 import fcntl
 import json
 import os
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from meet_your_code.changes import SHA
@@ -31,27 +32,32 @@ def log_path():
 
 
 def _lines(path):
-    """Every readable entry in the log, oldest first; a line that is not a JSON object is passed over."""
+    """(entries, passed over): every entry in the log with a known outcome, oldest first, and how many
+    non-blank lines were not one (not a JSON object, or an outcome this version does not know)."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:  # governance: allow-silent SF002: no log yet means nothing was asked yet
-        return []
-    entries = []
+        return [], 0
+    entries, passed = [], 0
     for line in text.split("\n"):  # the record delimiter only: an answer may hold U+2028 and the like
+        if not line.strip():
+            continue
         try:
             entry = json.loads(line)
-        except ValueError:  # governance: allow-silent SF002: a line another program broke is not this merge's answer
-            continue
-        if isinstance(entry, dict):
+        except (ValueError, RecursionError):  # governance: allow-silent SF002: a line another program broke is not an answer; counted below
+            entry = None
+        if isinstance(entry, dict) and entry.get("outcome") in OUTCOMES:
             entries.append(entry)
-    return entries
+        else:
+            passed += 1
+    return entries, passed
 
 
 def asked(root, start, end):
     """What the log says happened to the question on the merge start..end in repository `root`, or None:
     {"outcome", "question"} from its latest line for that merge, as the page shows it."""
     found = None
-    for entry in _lines(log_path()):
+    for entry in _lines(log_path())[0]:
         if (entry.get("repo"), entry.get("from"), entry.get("to")) == (str(root), start, end):
             found = entry
     if found is None:
@@ -107,6 +113,11 @@ def validate(packet, body):
         raise PlanError("an answered question needs the answer's text")
     elif len(answer) > MAX_ANSWER:
         raise PlanError(f"the answer is longer than {MAX_ANSWER} characters")
+    else:
+        try:
+            answer.encode("utf-8")
+        except UnicodeEncodeError:  # a lone surrogate (JSON allows "\ud800"), which no log line can hold
+            raise PlanError("the answer holds a character that is not valid text") from None
     return start, end, lesson, outcome, answer and answer.strip()
 
 
@@ -145,6 +156,71 @@ def record(packet, root, head, body, coach):
         finally:
             os.close(fd)  # lets go of the file lock too
     return {"asked": {key: entry[key] for key in ("outcome", "question")}, "check": check}
+
+
+def _when(entry):
+    """The entry's date as a datetime, or None when it has none this can read."""
+    try:
+        return datetime.fromisoformat(entry.get("date"))
+    except (TypeError, ValueError):  # governance: allow-silent SF002: an undated line is counted as passed over
+        return None
+
+
+def _coached(entry):
+    """An answered entry's coaching counts {right, missed, wrong}, or None when it carries none to count."""
+    coaching = entry.get("coaching") if entry.get("outcome") == "answered" else None
+    if not isinstance(coaching, dict):
+        return None
+    counts = {key: coaching.get(key) for key in ("right", "missed", "wrong")}
+    if not all(type(n) is int and n >= 0 for n in counts.values()):
+        return None
+    return counts
+
+
+def summary(root, lessons):
+    """The "Am I learning?" view (#9328), from the log alone: repository `root`'s lessons (None outside git)
+    per week (weeks start Monday, in the time zone each line was written in), answered and skipped, the
+    coaching counts of the answered ones, the part lessons in `lessons` never asked about, and one total
+    across every repository. A line with no known outcome or readable date is counted, never shown."""
+    entries, passed = _lines(log_path())
+    dated = []
+    for entry in entries:
+        when = _when(entry)
+        if when is None:
+            passed += 1
+        else:
+            dated.append((when, entry))
+    mine = [(when, entry) for when, entry in dated if root is not None and entry.get("repo") == str(root)]
+    weeks = {}
+    for when, entry in mine:
+        start = (when.date() - timedelta(days=when.weekday())).isoformat()
+        week = weeks.setdefault(
+            start, {"week": start, "shown": 0, "answered": 0, "skipped": 0, "coached": 0, "right": 0, "missed": 0, "wrong": 0}
+        )
+        week["shown"] += 1
+        week[entry["outcome"]] += 1
+        counts = _coached(entry)
+        if counts is not None:
+            week["coached"] += 1
+            for key, n in counts.items():
+                week[key] += n
+    seen = {entry.get("question_id") for _, entry in mine if isinstance(entry.get("question_id"), str)}
+    # The lessons a merge can ask about: the page's mergeLesson needs an id and a question.
+    parts = [x for x in lessons if isinstance(x, dict) and isinstance(x.get("id"), str) and isinstance(x.get("question"), str)]
+    everywhere = [entry for _, entry in dated]
+    return {
+        "repo": None if root is None else str(root),
+        "shown": len(mine),
+        "weeks": [weeks[key] for key in sorted(weeks)],
+        "parts": len(parts),
+        "never_asked": [{key: x.get(key) for key in ("kind", "language", "name")} for x in parts if x["id"] not in seen],
+        "all_repos": {
+            "shown": len(everywhere),
+            "answered": sum(entry["outcome"] == "answered" for entry in everywhere),
+            "repos": len({str(entry.get("repo")) for entry in everywhere}),
+        },
+        "passed_over": passed,
+    }
 
 
 class AlreadyAsked(Exception):

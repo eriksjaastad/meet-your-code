@@ -2262,9 +2262,12 @@ test("an open lesson tab shows the next lesson in place and marks it until viewe
     assert.deepEqual(errors, []);
 
     // Closing the tab tells the server, so the next lesson opens a tab again (in the background).
+    // Left just after an ask is answered, so no ask still on its way touches the file after the beacon clears it.
+    await page.waitForResponse((r) => r.url().endsWith("/latest.json"), { timeout: 10_000 });
     await page.goto("about:blank"); // leaving the page, as closing the tab does: both fire pagehide
     const polled = join(dir, ".git", "meet-your-code-lessons.polled");
-    for (let i = 0; i < 50 && statSync(polled).mtimeMs !== 0; i += 1) await new Promise((ok) => setTimeout(ok, 100));
+    for (let i = 0; i < 150 && statSync(polled).mtimeMs !== 0; i += 1) await new Promise((ok) => setTimeout(ok, 100));
+    assert.equal(statSync(polled).mtimeMs, 0, "the closing tab's beacon reached the server");
     writeFileSync(join(dir, "a.py"), source(4));
     const fourth = commit("feat: Return four");
     assert.match(open(third, fourth), /^http:\/\/127\.0\.0\.1:\d+\/\?from=/, "no tab is open now, so the browser is asked");

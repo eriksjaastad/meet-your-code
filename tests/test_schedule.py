@@ -453,6 +453,27 @@ class AgentsFolderTest(unittest.TestCase):
         launchctl.assert_not_called()
 
 
+class NewRepositoryTest(ScheduleCase):
+    def test_a_snooze_over_a_review_set_before_the_first_commit_opens_one_session_from_the_start(self):
+        fresh = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        git(fresh, "init", "-q")
+        schedule.set_review(fresh, "daily", time="18:00", at=at(4, 9))
+        schedule.set_snooze(fresh, timedelta(hours=1), at=at(4, 17))
+        empty = schedule.settings(fresh)["last"]["commit"]
+        ends = []
+        for n in (1, 2):
+            (fresh / "a.py").write_text(f"x = {n}\n")
+            git(fresh, "add", "a.py")
+            git(fresh, *COMMIT, "-m", str(n))
+            ends.append(git(fresh, "rev-parse", "HEAD"))
+        state = schedule.settings(fresh)
+        state["snooze"]["held"] = [[empty, ends[0]], [ends[0], ends[1]]]  # the first commit's hook starts at nothing
+        schedule._write(schedule._git_dir(fresh), state)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(schedule.tick(fresh, at(4, 18), self.opener), 0)
+        self.assertEqual(self.opened, [(empty, ends[1], "daily")])
+
+
 class QuietCountsTest(ScheduleCase):
     def test_counts_this_repositorys_quiet_changes_in_the_range_by_kind(self):
         second, third = self.commit("two"), self.commit("three")

@@ -200,8 +200,10 @@ def set_snooze(cwd, length, at=None, opener=None):
             until = (when + length).replace(second=0, microsecond=0)
             until += timedelta(minutes=1) if until < when + length else timedelta()
             earlier = state["snooze"] or {}
-            # Where the session starts: HEAD now, whatever order the hooks of the commits after it finish in.
-            start = earlier.get("start") or _head(root)
+            running = earlier and datetime.fromisoformat(earlier["until"]) > when
+            # Where the session starts: HEAD now (or where a snooze still running began), whatever order the hooks
+            # of the commits after it finish in. An ended one's start was delivered already.
+            start = earlier.get("start") if running and earlier.get("start") else _head(root)
             state["snooze"] = {"until": until.isoformat(timespec="seconds"), "start": start, "held": earlier.get("held", [])}
             state["root"] = root or state["root"]
             _apply(git_dir, state)
@@ -307,8 +309,16 @@ def _agent(git_dir, state):
 
 def locked(root):
     """The schedule lock of `root`'s repository. A hook checks whether a scheduled session covers its lesson, and
-    opens or holds it, inside it; `tick` opens a session inside it: so neither replaces the other's lesson."""
-    return _locked(_git_dir(root))
+    opens or holds it, inside it; `tick` opens a session inside it: so neither replaces the other's lesson.
+    The lock file is opened here, not at `with`, so a caller's fallback sees an OSError from it."""
+    return _holding(open(lessons._state(_git_dir(root), "schedule.lock"), "w"))
+
+
+@contextlib.contextmanager
+def _holding(lock):
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def hold(root, start, end, lock=True):
@@ -407,8 +417,11 @@ def tick(root, when=None, opener=None):
             return 0  # only lessons held on another branch: nothing to open here yet
         review = review or "snooze"
         start = lessons._git(root, "merge-base", "--octopus", *starts) if len(starts) > 1 else starts[0]
-        if start is None:
-            raise OSError(f"git found no commit the session's starts {', '.join(s[:12] for s in starts)} share")
+        if start is None:  # no shared history, as with the starting commit of a review set before the first commit
+            dated = [(lessons._git(root, "log", "-1", "--format=%ct", s), s) for s in starts]
+            if any(date is None for date, _ in dated):
+                raise OSError(f"git could not read the session's starts {', '.join(s[:12] for s in starts)}")
+            start = min(dated, key=lambda pair: int(pair[0]))[1]  # the oldest
         if start != head:
             waiting = _uncommitted_code(root)
             if waiting:

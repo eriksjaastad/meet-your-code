@@ -130,6 +130,8 @@ def _merge_problem(cwd, path):
             f"{runner} instead of this hook, and lessons will not open until that hook also runs this one:\n"
             "  " + DISPATCH
         )
+    if shared and not os.access(runner, os.X_OK):
+        return f"git runs {runner} instead of this hook, and it is not executable, so git does not run it"
     return None
 
 

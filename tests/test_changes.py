@@ -158,7 +158,8 @@ class ChangesTest(MergeCase):
             with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(outside).parent)}):
                 self.assertIsNone(changes.snapshot(outside))
         self.assertIsNone(changes.snapshot(self.root / "alpha.py"))
-        self.assertEqual(self.snap, {"root": self.root, "head": self.end, "dirty": []})
+        tree = git(self.root, "rev-parse", f"{self.end}^{{tree}}")
+        self.assertEqual(self.snap, {"root": self.root, "head": self.end, "dirty": [], "tree": tree})
 
     def test_a_broken_git_is_an_error_not_a_missing_repository(self):
         with mock.patch.dict(os.environ, {"PATH": ""}), self.assertRaisesRegex(PlanError, "git could not run"):
@@ -207,6 +208,16 @@ class SavedEditsTest(MergeCase):
         self.assertEqual((found["commits"], found["commit_count"]), ([changes.SAVED_SUBJECT], 1))
         self.assertEqual([p["name"] for p in found["parts"]], ["beta"])
         self.assertEqual((found["outside"], found["deleted"]), (["new.py"], ["two.js"]))  # secret.py is ignored
+
+    def test_saves_that_put_heads_code_back_still_match(self):
+        before = (self.root / "beta.py").read_text()
+        (self.root / "beta.py").write_text("def main():\n    return 0\n")
+        (self.root / "beta.py").write_text(before)  # edited, then saved back as it was
+        snap = changes.snapshot(self.root)
+        self.assertEqual(snap["dirty"], [])
+        end = changes.saved_commit(self.root)
+        found = changes.changes(snap, self.payload, self.end, end)
+        self.assertEqual((found["drawn"], found["parts"], found["outside"]), ("match", [], []))
 
     def test_the_same_saved_code_is_the_same_commit(self):
         self.save_edits()

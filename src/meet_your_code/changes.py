@@ -87,8 +87,11 @@ def snapshot(target):
     )
     dirty = sorted(entry[3:].removeprefix(prefix) for entry in status.split("\0") if entry)
     snap = {"root": folder, "head": head.stdout.strip() if head.returncode == 0 else None, "dirty": dirty}
-    if dirty:  # what a saved-edits lesson's last commit is matched by (#9348)
+    # What a saved-edits lesson's last commit is matched by (#9348); saves that put HEAD's code back match too.
+    if dirty:
         snap["tree"] = _worktree_tree(folder)
+    elif snap["head"]:
+        snap["tree"] = _git(folder, "rev-parse", f"{snap['head']}^{{tree}}").strip()
     return snap
 
 

@@ -100,6 +100,10 @@ class LessonsHookTest(unittest.TestCase):
         (shared / "post-merge").write_text('#!/bin/sh\nhook="$(git rev-parse --git-common-dir)/hooks/post-merge"\n')
         self.assertEqual(quiet(lessons.turn_on, self.repo)[0], 1)  # naming the path is not running it
         (shared / "post-merge").write_text(f"#!/bin/sh\n{lessons.DISPATCH}\n")
+        code, err = quiet(lessons.turn_on, self.repo)
+        self.assertEqual(code, 1)  # git skips a hook it cannot execute
+        self.assertIn("not executable", err)
+        (shared / "post-merge").chmod(0o755)
         self.assertEqual(quiet(lessons.turn_on, self.repo)[0], 0)  # the shared hook runs ours now
         self.assertEqual(quiet(lessons.status, self.repo)[0], 0)
 

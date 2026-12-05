@@ -116,12 +116,15 @@ def mark(snap, payload, found, start, end):
     return found
 
 
+UNCOMMITTED = "this chart shows uncommitted edits, which no commit holds, so lessons are not noted: commit them, then reload"
+
+
 def drawn_commit(snap, payload):
-    """The commit holding the code the overview shows, for a lesson asked for on the page (#9352): HEAD, or, when it
-    was drawn with uncommitted edits to charted code, those files as a saved-edits commit (the same one a lesson
-    on saved edits makes). None in a repository with nothing committed or saved."""
-    if snap.get("tree") and changes._touches_chart(snap, payload):
-        return changes._commit(snap["root"], snap["tree"], *([snap["head"]] if snap["head"] else []))
+    """The commit holding the code the overview shows, for a lesson asked for on the page (#9352): HEAD. None in a
+    repository with nothing committed, and None when the overview was drawn with uncommitted edits to code it charts:
+    no commit holds that code (saved-edits commits went with #9355), so nothing is noted, as for a mismatched page."""
+    if snap["dirty"] and changes._touches_chart(snap, payload):
+        return None
     return snap["head"]
 
 
@@ -129,9 +132,11 @@ def progress(snap, payload):
     """{"at": commit, "parts": {id: {"at", "date"} or None}} for every part in the overview, against the code it shows
     (`at`, its drawn_commit; None with nothing committed): which are taught and unchanged since, so "from where I left
     off" starts at the first that is not (#9352). The page sends `at` back with each note, so a page drawn from other
-    code than this server's is never noted as taught."""
+    code than this server's is never noted as taught. Drawn with uncommitted edits, "error" says why nothing is noted."""
     ids = [part_id(p) for p in changes.parts(payload)]
     end = drawn_commit(snap, payload)
+    if end is None and snap["head"]:
+        return {"at": None, "parts": dict.fromkeys(ids), "error": UNCOMMITTED}
     return {"at": end, "parts": dict.fromkeys(ids) if end is None else _status(snap, payload, ids, end)}
 
 
@@ -173,13 +178,13 @@ def note(snap, payload, pid, at):
     """Note one part's lesson as shown on the page (#9352), at the commit the overview shows; returns {"taught": [ids]}.
     Its line has that commit as both `from` and `to`. A part already taught and unchanged since is not noted again.
     `at` is the commit the page was drawn from (progress' `at`): a page left open from before this server's code (a
-    new commit, new saved edits) showed other code, so nothing is noted and learning.Stale says why."""
+    new commit) showed other code, so nothing is noted and learning.Stale says why."""
     current = next((p for p in changes.parts(payload) if part_id(p) == pid), None)
     if current is None:
         raise changes.PlanError(f"no part {pid!r} in this overview")
     end = drawn_commit(snap, payload)
     if end is None:
-        raise changes.PlanError("nothing is committed or saved here yet, so a lesson cannot be noted")
+        raise changes.PlanError(UNCOMMITTED if snap["head"] else "nothing is committed here yet, so a lesson cannot be noted")
     if at != end:
         raise learning.Stale("this page shows older code than the folder has now: reload it to go on")
     root = str(Path(snap["root"]).resolve())

@@ -116,16 +116,19 @@ class OnDemandTest(TaughtCase):
         _, snap, payload = self.change("alpha.py", "from helpers import shared\n\ndef main():\n    return shared() * 30\n", "feat: Thirty")
         self.assertFalse(self.taught(snap, payload)["component:python:alpha"], "changed since: taught again")
 
-    def test_a_part_seen_in_saved_edits_is_noted_at_their_saved_commit(self):
+    def test_a_chart_drawn_with_uncommitted_edits_notes_nothing_and_says_so(self):
+        # No commit holds uncommitted code (saved-edits commits went with #9355), so nothing is noted until it is.
         (self.root / "beta.py").write_text("from helpers import shared\n\ndef main():\n    return shared() + 400\n")
         snap, payload = changes.snapshot(self.root), overview.build(self.root)
-        taught.note(snap, payload, "component:python:beta", taught.progress(snap, payload)["at"])
-        [line] = self.lines()
-        self.assertNotEqual(line["to"], self.end)
-        self.assertEqual(changes._git(self.root, "rev-parse", f"{line['to']}^{{tree}}").strip(), snap["tree"])
-        self.assertTrue(self.taught(snap, payload)["component:python:beta"])
-        commit(self.root, "feat: Four hundred")
-        self.assertTrue(self.taught(changes.snapshot(self.root), overview.build(self.root))["component:python:beta"], "committed as seen")
+        found = taught.progress(snap, payload)
+        self.assertEqual((found["at"], found["error"]), (None, taught.UNCOMMITTED))
+        self.assertFalse(any(found["parts"].values()))
+        with self.assertRaisesRegex(changes.PlanError, "uncommitted edits"):
+            taught.note(snap, payload, "component:python:beta", found["at"])
+        self.assertFalse((self.home / "taught.jsonl").exists())
+        merged = commit(self.root, "feat: Four hundred")
+        snap, payload = changes.snapshot(self.root), overview.build(self.root)
+        self.assertEqual(taught.note(snap, payload, "component:python:beta", merged), {"taught": ["component:python:beta"]})
 
     def test_a_merge_lesson_counts_as_seen_and_an_unknown_part_is_refused(self):
         taught.record(self.snap, self.payload, self.start, self.end)
@@ -136,17 +139,16 @@ class OnDemandTest(TaughtCase):
         self.assertEqual(len(self.lines()), 1)
 
     def test_a_page_drawn_from_older_code_notes_nothing(self):
-        # The page was drawn at self.end; the server now shows a newer commit, then newer saved edits on it.
-        _, snap, payload = self.change("beta.py", "from helpers import shared\n\ndef main():\n    return shared() + 7\n", "feat: Seven")
+        # The page was drawn at self.end; the server now shows a newer commit, then uncommitted edits on it.
+        second, snap, payload = self.change("beta.py", "from helpers import shared\n\ndef main():\n    return shared() + 7\n", "feat: Seven")
         with self.assertRaisesRegex(learning.Stale, "reload"):
             taught.note(snap, payload, "component:python:beta", self.end)
-        drawn = taught.progress(snap, payload)["at"]
         (self.root / "beta.py").write_text("from helpers import shared\n\ndef main():\n    return shared() + 7000\n")
         edited = changes.snapshot(self.root), overview.build(self.root)
-        with self.assertRaises(learning.Stale):
-            taught.note(*edited, "component:python:beta", drawn)
+        with self.assertRaisesRegex(changes.PlanError, "uncommitted edits"):
+            taught.note(*edited, "component:python:beta", second)
         self.assertFalse((self.home / "taught.jsonl").exists())
-        self.assertEqual(taught.note(*edited, "component:python:beta", taught.progress(*edited)["at"]), {"taught": ["component:python:beta"]})
+        self.assertEqual(taught.note(snap, payload, "component:python:beta", second), {"taught": ["component:python:beta"]})
 
 
 class TaughtServerTest(TaughtCase):
@@ -210,9 +212,11 @@ class TaughtServerTest(TaughtCase):
         self.assertEqual((at(server, "/overview.json"), at(server, "/teach.json")), (self.end, self.end))
         (self.root / "beta.py").write_text("from helpers import shared\n\ndef main():\n    return shared() + 90000\n")
         snap, payload = changes.snapshot(self.root), overview.build(self.root)
-        saved = self.serve(snap, payload)
-        self.assertEqual(at(saved, "/teach.json"), taught.progress(snap, payload)["at"])
-        self.assertNotEqual(at(saved, "/teach.json"), self.end)
+        edited = self.serve(snap, payload)  # drawn with uncommitted edits: no commit holds it, so none is named
+        self.assertEqual((at(edited, "/overview.json"), at(edited, "/teach.json")), (None, None))
+        status, found = self.ask(edited, "GET", "/taught.json")
+        self.assertEqual((status, found["at"], found["error"]), (200, None, taught.UNCOMMITTED))
+        self.assertFalse(any(found["parts"].values()))
         self.assertIsNone(at(self.serve(None, self.payload), "/overview.json"))
 
     def test_taught_is_refused_without_json_or_git_and_a_bad_range_says_why(self):

@@ -1164,7 +1164,7 @@ const DRAWN_NOTE = {
 
 /** The merge's lesson, at the top of the first screen (#9326): its commits, then the parts it changed, each opening
  * its own lesson, then changed files in no part and deleted files. "" when the page was opened without a merge. */
-export function renderChanges(changes, data = {}) {
+export function renderChanges(changes, data = {}, teach = undefined, merge = {}) {
   if (!changes) return "";
   const head = `<h2 class="ov-section-head">${esc(CHANGES_TITLE)}</h2>`;
   if (changes.error) {
@@ -1207,7 +1207,53 @@ export function renderChanges(changes, data = {}) {
     ${cards ? `<h3 class="ov-changes-sub">Parts of your program it changed</h3><div class="ov-grid">${cards}</div>` : unplaced ? "" : `<p class="ov-empty">It changed no charted part of your program.</p>`}
     ${named(unplaced ? "Changed files" : "Changed files in no part", strings(changes.outside))}
     ${named("Deleted files", strings(changes.deleted))}
+    ${renderMergeQuestion(changes, mergeLesson(changes, teach), merge)}
   </section>`;
+}
+
+/** The lesson whose question a merge asks (#9327): the first changed part's own, the one its Practice your
+ * answer asks. undefined when the merge changed no part that has a lesson. */
+export function mergeLesson(changes, teach) {
+  const lessons = list(teach?.lessons);
+  for (const p of list(changes?.parts)) {
+    const found = lessons.find((x) => x?.id === `${p?.kind}:${p?.language}:${p?.name}` && typeof x.question === "string");
+    if (found) return found;
+  }
+  return undefined;
+}
+
+const OUTCOME_TEXT = { answered: "Answered", skipped: "Skipped" };
+export const LOGGED_NOTE = "Saved in the learning log on this computer; nothing left it.";
+
+// The merge's one question, or how it went when it was already answered or skipped (read back from the log).
+function renderMergeQuestion(changes, lesson, merge = {}) {
+  const head = `<div class="ov-teach-head">${PENCIL_SVG}<h3>One question about this merge</h3></div>`;
+  const wrap = (body, outcome = "") =>
+    `<section class="ov-teacher ov-merge-question" aria-label="One question about this merge"${outcome ? ` data-outcome="${esc(outcome)}"` : ""}><div class="ov-teach-box">${head}${body}</div></section>`;
+  if (typeof changes.asked?.error === "string") return wrap(`<p class="ov-error" role="alert">${esc(changes.asked.error)}</p>`);
+  const asked = merge.asked || changes.asked;
+  if (asked && Object.hasOwn(OUTCOME_TEXT, asked.outcome)) {
+    return wrap(
+      `<p class="ov-merge-q">“${esc(asked.question)}”</p>
+      <p class="ov-merge-outcome" role="status"><strong>${OUTCOME_TEXT[asked.outcome]}</strong> <span class="ov-card-meta">${esc(LOGGED_NOTE)}</span></p>
+      ${renderCheck(merge.check)}`,
+      asked.outcome
+    );
+  }
+  if (!lesson) return "";
+  const status = merge.pending
+    ? `<p class="ov-card-meta" role="status">${merge.pending === "answered" ? "Checking…" : "Saving…"}</p>`
+    : merge.error
+      ? `<p class="ov-error" role="alert">Not saved: ${esc(merge.error)}</p>`
+      : "";
+  return wrap(`<p class="ov-merge-q">“${esc(lesson.question)}”</p>
+      <label for="ov-merge-answer">Answer in your own words, or skip it</label>
+      <textarea id="ov-merge-answer" name="merge_answer" rows="3" maxlength="4000" placeholder="Write 1–2 sentences as if someone just asked you…">${esc(merge.text || "")}</textarea>
+      <div class="ov-merge-actions">
+        <button type="button" data-action="merge-answer" data-question="${esc(lesson.id)}">Check my answer</button>
+        <button type="button" class="ov-skip" data-action="merge-skip" data-question="${esc(lesson.id)}">Skip</button>
+      </div>
+      ${status}`);
 }
 
 // One question opened: its chalkboard answer, dual-coded visual diagram, concept card, teacher cards, and marked code.
@@ -1309,7 +1355,7 @@ export function initialState(data, section = sections(data)[0]?.key ?? null) {
 }
 
 /** Render the full project overview HTML (header, main drill-down view, questions rail, and packages sidebar). */
-export function renderOverview(data, state = initialState(data), teach = undefined, lit = new Set(), talk = {}, changes = undefined) {
+export function renderOverview(data, state = initialState(data), teach = undefined, lit = new Set(), talk = {}, changes = undefined, merge = {}) {
   const marked = new Set([...lit].map((id) => esc(id)));
   // The merge's lesson leads the first screen, above the questions at every width (#9326).
   const home = !state?.question && !state?.component && !state?.shared && !state?.tab;
@@ -1320,7 +1366,7 @@ export function renderOverview(data, state = initialState(data), teach = undefin
   ].join("");
   return light(`
     ${renderHeader(data)}
-    ${home ? renderChanges(changes, data) : ""}
+    ${home ? renderChanges(changes, data, teach, merge) : ""}
     <div class="ov-layout"${layoutAttrs}>
       <main class="ov-main">${renderMain(data, state, teach, talk, changes)}</main>
       ${questionsHtml}
@@ -1344,9 +1390,18 @@ export function litBoxes(teach, state) {
 }
 
 /** POST one teacher request; resolves to its JSON, or {error} with the server's reason. */
-export async function postTeacher(body) {
+export function postTeacher(body) {
+  return postJson("/teacher", body);
+}
+
+/** POST a merge question's answer or skip to the learning log (#9327); a refusal keeps the server's other fields. */
+export function postLessonLog(body) {
+  return postJson("/lesson-log", body);
+}
+
+async function postJson(path, body) {
   try {
-    const response = await fetch("/teacher", {
+    const response = await fetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -1354,7 +1409,7 @@ export async function postTeacher(body) {
     const said = await response.json().catch(() => null);
     if (!response.ok) {
       const why = typeof said?.error === "string" && said.error ? said.error : `Server returned HTTP ${response.status}`;
-      return { error: why };
+      return { ...(said && typeof said === "object" ? said : {}), error: why };
     }
     return said && typeof said === "object" ? said : { error: "the server sent no answer" };
   } catch (err) {
@@ -1363,17 +1418,20 @@ export async function postTeacher(body) {
 }
 
 /** Mount the interactive overview page into DOM element `root` and wire click navigation over `data`. */
-export function createApp(root, data, teach = undefined, post = postTeacher, modes = modeStore, changes = undefined) {
+export function createApp(root, data, teach = undefined, post = postTeacher, modes = modeStore, changes = undefined, postLog = postLessonLog) {
   let state = { ...initialState(data), mode: modes.get() };
   let lit = new Set(); // stays lit after Back, so the boxes are still marked while walking the components
   const talk = {}; // per question: chosen style, typed text, latest lesson and check
 
   let shown = null; // the question or component lesson whose form is on the page now
+  let merge = {}; // the merge's one question (#9327): typed text, pending, error, then how it went
 
   const field = (name) => root.querySelector?.(`[name="${name}"]`)?.value;
 
   // Keep what the user typed before the page is rebuilt, so no redraw loses it.
   function save() {
+    const typed = field("merge_answer");
+    if (typed !== undefined) merge = { ...merge, text: typed };
     if (!shown) return;
     const text = field("teach_back");
     if (text !== undefined) talk[shown] = { ...talk[shown], text };
@@ -1381,7 +1439,7 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
 
   function draw() {
     save();
-    root.innerHTML = renderOverview(data, state, teach, lit, talk, changes);
+    root.innerHTML = renderOverview(data, state, teach, lit, talk, changes, merge);
     shown = state.question || lessonId(state);
   }
 
@@ -1395,6 +1453,20 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
     const reply = await post({ question_id: qid, ...body });
     const extra = !reply?.error && onReply ? onReply(reply) : {};
     talk[qid] = { ...talk[qid], ...extra, [key]: reply };
+    draw();
+  }
+
+  // Log the merge question's answer or skip once; the server coaches an answer and says how it went.
+  async function logMerge(qid, body) {
+    save();
+    if (merge.pending || merge.asked) return;
+    merge = { ...merge, pending: body.outcome, error: null };
+    draw();
+    const reply = await postLog({ from: changes?.from, to: changes?.to, question_id: qid, ...body });
+    // Answered or skipped now, or already (a 409 says how): either way the question is done.
+    merge = reply?.asked
+      ? { asked: reply.asked, check: reply.check }
+      : { ...merge, pending: null, error: reply?.error || "the server sent no answer" };
     draw();
   }
 
@@ -1435,6 +1507,21 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
         return;
       }
       ask(value("data-question"), "check", { action: "teach_back", student_text: text });
+      return;
+    }
+    if (action === "merge-skip") {
+      logMerge(value("data-question"), { outcome: "skipped" });
+      return;
+    }
+    if (action === "merge-answer") {
+      const text = (field("merge_answer") || "").trim();
+      if (!text) {
+        save();
+        merge = { ...merge, error: "write your answer first, or skip it" };
+        draw();
+        return;
+      }
+      logMerge(value("data-question"), { outcome: "answered", answer: text });
       return;
     }
     if (action === "set-mode") {

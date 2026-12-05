@@ -1,7 +1,7 @@
 // The overview page's modules as functions, then once in a real browser against `meet-your-code DIR`.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -26,6 +26,9 @@ import {
   initialState,
   lessonId,
   loadChanges,
+  LOGGED_NOTE,
+  mergeLesson,
+  postLessonLog,
   renderChanges,
   renderComponentLesson,
   renderPairLesson,
@@ -608,6 +611,106 @@ test("loadChanges asks only when the address carries both ends of the merge", as
   assert.deepEqual(await loadChanges("?from=x&to=y", answer(400, { error: "not a full commit id: 'x'" })), { error: "not a full commit id: 'x'" });
   assert.deepEqual(await loadChanges("?from=x&to=y", answer(404, null)), { error: "Server returned HTTP 404" });
   assert.deepEqual(await loadChanges("?from=x&to=y", async () => { throw new Error("offline"); }), { error: "offline" });
+});
+
+// #9327: the merge asks one question, the first changed part's own, and logs the answer or the skip once.
+const FROM = "a".repeat(40);
+const TO = "b".repeat(40);
+const mergeChanges = (extra = {}) => ({ ...sampleChanges(), from: FROM, to: TO, asked: null, ...extra });
+const question = (html) => html.slice(html.indexOf("ov-merge-question"), html.indexOf("ov-layout"));
+
+test("a merge that changed a part asks that part's own question; one with no part asks nothing", () => {
+  const data = samplePythonData();
+  const html = renderOverview(data, initialState(data), lessonTeach(), new Set(), {}, mergeChanges());
+  assert.ok(html.includes("One question about this merge"));
+  assert.ok(question(html).includes("“What is demo for?”"), "the first changed part's lesson question");
+  assert.ok(html.includes('data-action="merge-answer" data-question="component:python:demo"'));
+  assert.ok(html.includes('data-action="merge-skip" data-question="component:python:demo"'));
+  assert.equal(mergeLesson(mergeChanges(), lessonTeach()).id, "component:python:demo");
+  // A first part with no lesson is passed over for the next one that has one.
+  const later = { ...mergeChanges(), parts: [{ kind: "component", language: "python", name: "nolesson", files: [] }, sampleChanges().parts[1]] };
+  assert.equal(mergeLesson(later, lessonTeach()).id, "shared:python:sub/util.py");
+  for (const none of [mergeChanges({ parts: [] }), mergeChanges({ drawn: "other_commit", parts: [] }), { error: "git failed" }]) {
+    const page = renderOverview(data, initialState(data), lessonTeach(), new Set(), {}, none);
+    assert.equal(page.includes("ov-merge-question"), false, JSON.stringify(none));
+  }
+  // An already-answered or skipped merge says so instead of asking again.
+  for (const [outcome, word] of [["answered", "Answered"], ["skipped", "Skipped"]]) {
+    const asked = { outcome, question_id: "component:python:demo", question: "What is <demo> for?", date: "2026-12-05T10:00:00+00:00" };
+    const page = question(renderOverview(data, initialState(data), lessonTeach(), new Set(), {}, mergeChanges({ asked })));
+    assert.ok(page.includes(`<strong>${word}</strong>`), outcome);
+    assert.ok(page.includes("“What is &lt;demo&gt; for?”"), "the logged question, escaped");
+    assert.ok(page.includes(esc(LOGGED_NOTE)));
+    assert.equal(page.includes("merge_answer"), false, "no second chance to answer");
+  }
+  const broken = question(renderOverview(data, initialState(data), lessonTeach(), new Set(), {}, mergeChanges({ asked: { error: "could not read the learning log: <x>" } })));
+  assert.ok(broken.includes("could not read the learning log: &lt;x&gt;"));
+  assert.equal(broken.includes("merge_answer"), false);
+});
+
+test("skipping posts once, with the merge's range, and the page says Skipped", async () => {
+  const data = samplePythonData();
+  const { root, click } = formRoot({ merge_answer: "half typed" });
+  const logged = [];
+  let release;
+  const postLog = (body) => (logged.push(body), new Promise((resolve) => (release = resolve)));
+  createApp(root, data, lessonTeach(), async () => ({}), { get: () => "vibe", set() {} }, mergeChanges(), postLog);
+  click({ "data-action": "merge-skip", "data-question": "component:python:demo" });
+  click({ "data-action": "merge-skip", "data-question": "component:python:demo" });
+  assert.ok(root.innerHTML.includes("Saving…"));
+  release({ asked: { outcome: "skipped", question: "What is demo for?" }, check: null });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(logged, [{ from: FROM, to: TO, question_id: "component:python:demo", outcome: "skipped" }], "one post, no answer text");
+  assert.ok(question(root.innerHTML).includes("<strong>Skipped</strong>"));
+  click({ "data-action": "merge-answer", "data-question": "component:python:demo" });
+  assert.equal(logged.length, 1, "a done question posts nothing more");
+});
+
+test("answering posts the words once and shows the coaching the server ran; a refusal is said", async () => {
+  const data = samplePythonData();
+  const fields = { merge_answer: "" };
+  const { root, click } = formRoot(fields);
+  const logged = [];
+  const check = { source: "curriculum", verdict: "not_checked", what_the_code_does: "demo runs <things>", named: [], missed: [{ text: "run() calls helper()" }] };
+  const replies = [{ error: "the learning log is full" }, { asked: { outcome: "answered", question: "What is demo for?" }, check }];
+  const postLog = async (body) => (logged.push(body), replies.shift());
+  createApp(root, data, lessonTeach(), async () => ({}), { get: () => "vibe", set() {} }, mergeChanges(), postLog);
+  click({ "data-action": "merge-answer", "data-question": "component:python:demo" });
+  assert.ok(root.innerHTML.includes("write your answer first, or skip it"));
+  assert.equal(logged.length, 0, "an empty answer is not sent");
+  fields.merge_answer = "  demo runs the helper  ";
+  click({ "data-action": "merge-answer", "data-question": "component:python:demo" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(root.innerHTML.includes("Not saved: the learning log is full"));
+  assert.ok(root.innerHTML.includes("demo runs the helper  </textarea>"), "the words are kept to try again");
+  click({ "data-action": "merge-answer", "data-question": "component:python:demo" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(logged.length, 2);
+  assert.deepEqual(logged[1], { from: FROM, to: TO, question_id: "component:python:demo", outcome: "answered", answer: "demo runs the helper" });
+  const html = question(root.innerHTML);
+  assert.ok(html.includes("<strong>Answered</strong>"));
+  assert.ok(html.includes("demo runs &lt;things&gt;"), "the coaching result, as Practice your answer shows it");
+  assert.ok(html.includes("run() calls helper()"));
+  // A 409 (already answered in another tab) carries how it went, and the page shows that.
+  const again = formRoot({ merge_answer: "x" });
+  createApp(again.root, data, lessonTeach(), async () => ({}), { get: () => "vibe", set() {} }, mergeChanges(),
+            async () => ({ error: "already", asked: { outcome: "skipped", question: "What is demo for?" } }));
+  again.click({ "data-action": "merge-answer", "data-question": "component:python:demo" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(question(again.root.innerHTML).includes("<strong>Skipped</strong>"));
+});
+
+test("postLessonLog keeps the server's fields on a refusal", async () => {
+  const real = globalThis.fetch;
+  try {
+    const sent = [];
+    globalThis.fetch = async (url, init) => (sent.push([url, init]), { ok: false, status: 409, json: async () => ({ error: "already", asked: { outcome: "skipped" } }) });
+    assert.deepEqual(await postLessonLog({ outcome: "skipped" }), { error: "already", asked: { outcome: "skipped" } });
+    assert.equal(sent[0][0], "/lesson-log");
+    assert.equal(sent[0][1].headers["Content-Type"], "application/json");
+  } finally {
+    globalThis.fetch = real;
+  }
 });
 
 test("a JavaScript component's lesson is found under its own language", () => {
@@ -1405,6 +1508,8 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
   const offline = { ...process.env };
   delete offline.MEET_YOUR_CODE_MODEL;
   delete offline.ASBUILT_MODEL;
+  const home = mkdtempSync(join(tmpdir(), "myc-home-"));
+  offline.MEET_YOUR_CODE_HOME = home; // the learning log goes here, never the real one (#9327)
   const run = spawn("uv", ["run", "-q", "meet-your-code", dir, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"], signal: t.signal, env: offline });
   let err = "";
   run.stderr.on("data", (part) => (err += part));
@@ -1429,6 +1534,13 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
       await page.goto(`${await address}?from=${from}&to=${to}`);
       const merge = page.locator(".ov-changes");
       await merge.waitFor();
+      // The merge's one question: skipped at phone width, then read back from the log at laptop width.
+      const asked = merge.locator(".ov-merge-question");
+      assert.equal(await asked.locator(".ov-merge-q").innerText(), "“What is a for?”");
+      if (width === 375) await asked.locator('[data-action="merge-skip"]').click();
+      await asked.locator(".ov-merge-outcome").waitFor();
+      assert.ok((await asked.locator(".ov-merge-outcome").innerText()).startsWith("Skipped"));
+      assert.equal(await asked.locator("textarea").count(), 0);
       assert.deepEqual(await merge.locator(".ov-changes-commits li").allInnerTexts(), ["feat: Return three from a"]);
       assert.deepEqual(await merge.locator('[data-action="open-changed"]').evaluateAll((els) => els.map((e) => e.dataset.name)), ["a"]);
       assert.deepEqual(await merge.locator(".ov-changes-files li").allInnerTexts(), ["notes.txt"]);
@@ -1452,9 +1564,12 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
       assert.deepEqual(errors, []);
       await page.close();
     }
+    const lines = readFileSync(join(home, "learning-log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(lines.map((l) => [l.outcome, l.from, l.to, l.question_id]), [["skipped", from, to, "component:python:a"]], "one skip, one line");
   } finally {
     run.kill();
     await browser?.close();
     rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
 });

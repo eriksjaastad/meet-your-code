@@ -636,7 +636,7 @@ test("a merge that changed a part asks that part's own question; one with no par
   }
   // An already-answered or skipped merge says so instead of asking again.
   for (const [outcome, word] of [["answered", "Answered"], ["skipped", "Skipped"]]) {
-    const asked = { outcome, question_id: "component:python:demo", question: "What is <demo> for?", date: "2026-12-05T10:00:00+00:00" };
+    const asked = { outcome, question: "What is <demo> for?" };
     const page = question(renderOverview(data, initialState(data), lessonTeach(), new Set(), {}, mergeChanges({ asked })));
     assert.ok(page.includes(`<strong>${word}</strong>`), outcome);
     assert.ok(page.includes("“What is &lt;demo&gt; for?”"), "the logged question, escaped");

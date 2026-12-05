@@ -137,7 +137,7 @@ class LearningLogTest(MergeCase):
         self.post(self.body(outcome="answered", answer="it doubles"))
         asked = self.changes_json()["asked"]
         self.assertEqual(asked["outcome"], "answered")
-        self.assertEqual((asked["question_id"], asked["question"]), (self.qid, "What is alpha for?"))
+        self.assertEqual(asked, {"outcome": "answered", "question": "What is alpha for?"}, "only what the page shows")
         self.assertIsNone(self.changes_json(self.end, self.start)["asked"], "another range was not asked")
 
     def test_an_unreadable_log_is_said_on_the_page_not_a_failed_merge(self):

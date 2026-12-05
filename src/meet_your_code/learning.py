@@ -46,14 +46,14 @@ def _lines(path):
 
 def asked(root, start, end):
     """What the log says happened to the question on the merge start..end in repository `root`, or None:
-    {"outcome", "question_id", "question", "date"} from its latest line for that merge."""
+    {"outcome", "question"} from its latest line for that merge, as the page shows it."""
     found = None
     for entry in _lines(log_path()):
         if (entry.get("repo"), entry.get("from"), entry.get("to")) == (str(root), start, end):
             found = entry
     if found is None:
         return None
-    return {key: found.get(key) for key in ("outcome", "question_id", "question", "date")}
+    return {key: found.get(key) for key in ("outcome", "question")}
 
 
 def _summary(check):
@@ -133,7 +133,7 @@ def record(packet, root, body, coach):
             entry["answer"] = answer
             entry["coaching"] = _summary(check)
         _append(log_path(), entry)
-    return {"asked": {key: entry[key] for key in ("outcome", "question_id", "question", "date")}, "check": check}
+    return {"asked": {key: entry[key] for key in ("outcome", "question")}, "check": check}
 
 
 class AlreadyAsked(Exception):

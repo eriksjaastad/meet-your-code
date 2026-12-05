@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -226,6 +227,31 @@ class ChangesServerTest(MergeCase):
         self.assertEqual(status, 404)
         status, body = self.get(self.serve({"error": "git rev-parse failed: bad config"}), "/changes.json")
         self.assertEqual((status, json.loads(body)), (500, {"error": "git rev-parse failed: bad config"}))
+
+    def test_latest_json_gives_the_recorded_range_and_notes_each_ask_until_the_tab_closes(self):
+        # #9347: an open lesson tab polls this; `lessons open` reads the noted time to decide whether to open one.
+        server = self.serve(self.snap)
+        latest = self.root / ".git" / "meet-your-code-lessons.latest"
+        polled = self.root / ".git" / "meet-your-code-lessons.polled"
+        status, body = self.get(server, "/latest.json")
+        self.assertEqual((status, json.loads(body)), (200, {"from": None, "to": None}))
+        latest.write_text(f"{self.start} {self.end}\n")
+        os.utime(polled, (1, 1))
+        self.assertEqual(json.loads(self.get(server, "/latest.json")[1]), {"from": self.start, "to": self.end})
+        self.assertLess(time.time() - polled.stat().st_mtime, 5)
+        conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/latest.json", body=b"")  # what the tab's beacon sends as it closes
+        self.assertEqual(conn.getresponse().status, 204)
+        self.assertEqual(polled.stat().st_mtime, 0)
+        latest.write_text("half a line")
+        status, body = self.get(server, "/latest.json")
+        self.assertEqual(status, 500)
+        self.assertIn("could not read", json.loads(body)["error"])
+
+    def test_without_git_there_is_no_latest_json(self):
+        self.assertEqual(self.get(self.serve(None), "/latest.json")[0], 404)
+        self.assertEqual(self.get(self.serve({"error": "bad config"}), "/latest.json")[0], 404)
 
     def test_the_command_says_when_git_cannot_be_read_and_still_serves_the_overview(self):
         err = io.StringIO()

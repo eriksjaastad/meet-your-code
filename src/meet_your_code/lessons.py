@@ -239,18 +239,83 @@ def _restart(root, port, wait, git_dir, state):
 
 
 def _open_browser(url):
-    """Open the lesson in the browser; MEET_YOUR_CODE_OPEN=print prints the address instead (tests, checks)."""
+    """Open the lesson in the browser without bringing it to the front (#9347): on macOS `open -g` leaves the app
+    in use where it is. MEET_YOUR_CODE_OPEN=print prints the address instead (tests, checks)."""
     if os.environ.get("MEET_YOUR_CODE_OPEN") == "print":
         print(url, flush=True)
+    elif sys.platform == "darwin":
+        try:
+            done = subprocess.run(["open", "-g", url], capture_output=True, text=True, timeout=20, check=False)
+        except subprocess.TimeoutExpired:
+            raise OSError(f"open -g did not answer in 20 s; the lesson is at {url}") from None
+        if done.returncode != 0:
+            raise OSError(f"open -g could not open the lesson ({done.stderr.strip()}); it is at {url}")
     elif not webbrowser.open(url):
         raise OSError(f"no browser could be opened; the lesson is at {url}")
 
 
-def open_lesson(root, start, end, opener=_open_browser):
-    """Serve `root`'s overview on its port and open it on the merge range start..end."""
+# Seconds since an open lesson tab last asked for news, under which it is taken as open. A tab asks every 3 s, but a
+# browser slows the timers of a tab left in the background to about once a minute, so the margin is wide.
+WATCHED = 90
+
+
+def latest_file(git_dir):
+    """Where `lessons open` records the newest range for a checkout; the server's /latest.json reads it."""
+    return Path(git_dir) / "meet-your-code-lessons.latest"
+
+
+def polled_file(git_dir):
+    """A file whose change time is when a lesson tab last asked /latest.json (set to 0 when the tab closes). It sits
+    beside the checkout, not in the server, so a restart for the next lesson does not forget an open tab."""
+    return Path(git_dir) / "meet-your-code-lessons.polled"
+
+
+def _watched(git_dir):
+    """Whether a lesson tab for this checkout asked in the last WATCHED seconds, and so shows a new lesson itself."""
     try:
-        url = lesson_url(_server_port(Path(root)), start, end)
-        opener(url)
+        asked = polled_file(git_dir).stat().st_mtime
+    except FileNotFoundError:  # governance: allow-silent SF002: no file means no tab has ever asked, so none is open
+        return False
+    return time.time() - asked < WATCHED
+
+
+def _port_in(git_dir):
+    """The port the server record for this checkout names, or None without a readable one."""
+    try:
+        return int((Path(git_dir) / "meet-your-code-lessons.server").read_text().split()[0])
+    except (OSError, ValueError, IndexError):  # governance: allow-silent SF002: no record means no earlier server, so no tab can be asking it
+        return None
+
+
+def _record_latest(git_dir, start, end):
+    """Record start..end as the checkout's newest lesson, whole or not at all, for an open tab to pick up.
+    Each hook writes its own temporary file, so two merges' hooks never rename each other's."""
+    path = latest_file(git_dir)
+    part = path.with_name(f"{path.name}.{os.getpid()}.part")
+    part.write_text(f"{start} {end}\n")
+    os.replace(part, path)
+
+
+def open_lesson(root, start, end, opener=_open_browser):
+    """Serve `root`'s overview on its port and show it on the merge range start..end. A lesson tab already open
+    for this checkout picks the range up by itself, so the browser is asked only when none is (#9347). The range
+    is recorded once the server answers with the overview as it is after the merge, so the tab redraws from that."""
+    try:
+        lesson_url(0, start, end)  # only full commit ids, checked before anything starts
+        root = Path(root)
+        git_dir = _git(root, "rev-parse", "--absolute-git-dir")
+        if git_dir is None:
+            raise OSError(f"{root} is not a git repository")
+        before = _port_in(git_dir)
+        port = _server_port(root)
+        url = lesson_url(port, start, end)
+        _record_latest(git_dir, start, end)
+        # Asked after the restart, so a tab closed meanwhile counts as closed; an open tab still asks the old
+        # port, so a server that had to move to another one needs a new tab.
+        if port == before and _watched(git_dir):
+            print(f"meet-your-code: the open lesson tab shows {url} by itself", flush=True)
+        else:
+            opener(url)
     except (OSError, ValueError) as exc:
         return _fail(str(exc))
     return 0

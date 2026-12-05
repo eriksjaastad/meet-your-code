@@ -123,11 +123,85 @@ class LessonUrlTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lessons.lesson_url(8765, bad, B)
 
-    def test_open_lesson_hands_the_range_url_to_the_opener(self):
-        opened = []
-        with mock.patch.object(lessons, "_server_port", return_value=9000):
-            self.assertEqual(lessons.open_lesson("/repo", A, B, opener=opened.append), 0)
-        self.assertEqual(opened, [f"http://127.0.0.1:9000/?from={A}&to={B}"])
+    def repo(self):
+        repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        git(repo, "init", "-q")
+        return repo
+
+    def open_with(self, asked_ago, earlier_port=9000, closes_during_restart=False):
+        """open_lesson where a lesson tab last asked `asked_ago` seconds ago (None: never; "closed": it closed),
+        the earlier server was on `earlier_port` (None: none), and the new one comes up on 9000."""
+        repo, opened = self.repo(), []
+        polled = repo / ".git" / "meet-your-code-lessons.polled"
+        if asked_ago is not None:
+            polled.touch()
+            when = 0 if asked_ago == "closed" else time.time() - asked_ago
+            os.utime(polled, (when, when))
+        if earlier_port is not None:
+            (repo / ".git" / "meet-your-code-lessons.server").write_text(f"{earlier_port} 77")
+        latest = repo / ".git" / "meet-your-code-lessons.latest"
+        seen_at_restart = []
+
+        def restart(root):
+            seen_at_restart.append(latest.exists())
+            if closes_during_restart:
+                os.utime(polled, (0, 0))
+            return 9000
+
+        with (
+            mock.patch.object(lessons, "_server_port", side_effect=restart),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(lessons.open_lesson(repo, A, B, opener=opened.append), 0)
+        self.assertEqual(seen_at_restart, [False], "the range is recorded once the new server answers, not before")
+        self.assertEqual(latest.read_text(), f"{A} {B}\n")
+        return opened, out.getvalue()
+
+    def test_open_lesson_hands_the_range_url_to_the_opener_when_no_tab_is_open(self):
+        url = f"http://127.0.0.1:9000/?from={A}&to={B}"
+        for asked_ago in (None, "closed", lessons.WATCHED + 5):
+            with self.subTest(asked_ago=asked_ago):
+                self.assertEqual(self.open_with(asked_ago)[0], [url])
+        with self.subTest("the tab closed while the server restarted"):
+            self.assertEqual(self.open_with(1, closes_during_restart=True)[0], [url])
+        for earlier in (9001, None):
+            with self.subTest("the open tab asks a port the new server is not on", earlier=earlier):
+                self.assertEqual(self.open_with(1, earlier_port=earlier)[0], [url])
+
+    def test_an_open_tab_is_left_to_update_itself_and_the_browser_is_not_asked(self):
+        # A tab in the background may ask only once a minute: still open.
+        for asked_ago in (1, 65):
+            with self.subTest(asked_ago=asked_ago):
+                opened, out = self.open_with(asked_ago)
+                self.assertEqual(opened, [])
+                self.assertIn("the open lesson tab shows http://127.0.0.1:9000/", out)
+
+    def test_a_bad_range_or_a_failed_start_is_not_recorded(self):
+        repo = self.repo()
+        with mock.patch.object(lessons, "_server_port") as port:
+            self.assertEqual(quiet(lessons.open_lesson, repo, "HEAD", B)[0], 1)
+        port.assert_not_called()
+        with mock.patch.object(lessons, "_server_port", side_effect=OSError("did not answer")):
+            self.assertEqual(quiet(lessons.open_lesson, repo, A, B)[0], 1)
+        self.assertFalse((repo / ".git" / "meet-your-code-lessons.latest").exists())
+
+    def test_on_macos_the_browser_opens_in_the_background(self):
+        with (
+            mock.patch.dict(os.environ, {"MEET_YOUR_CODE_OPEN": ""}),
+            mock.patch.object(lessons.sys, "platform", "darwin"),
+            mock.patch.object(lessons.subprocess, "run", return_value=mock.Mock(returncode=0)) as run,
+            mock.patch.object(lessons.webbrowser, "open") as browser,
+        ):
+            lessons._open_browser("http://127.0.0.1:1/")
+        self.assertEqual(run.call_args.args[0], ["open", "-g", "http://127.0.0.1:1/"])
+        browser.assert_not_called()
+        with (
+            mock.patch.dict(os.environ, {"MEET_YOUR_CODE_OPEN": ""}),
+            mock.patch.object(lessons.sys, "platform", "darwin"),
+            mock.patch.object(lessons.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="no app")),
+            self.assertRaisesRegex(OSError, r"open -g could not open the lesson \(no app\); it is at http://127.0.0.1:1/"),
+        ):
+            lessons._open_browser("http://127.0.0.1:1/")
 
     def test_print_mode_prints_instead_of_opening(self):
         with (
@@ -142,10 +216,11 @@ class LessonUrlTest(unittest.TestCase):
     def test_a_browser_that_cannot_open_is_reported(self):
         with (
             mock.patch.dict(os.environ, {"MEET_YOUR_CODE_OPEN": ""}),
+            mock.patch.object(lessons.sys, "platform", "linux"),
             mock.patch.object(lessons.webbrowser, "open", return_value=False),
             mock.patch.object(lessons, "_server_port", return_value=9000),
         ):
-            code, err = quiet(lessons.open_lesson, "/repo", A, B)
+            code, err = quiet(lessons.open_lesson, self.repo(), A, B)
         self.assertEqual(code, 1)
         self.assertIn(f"no browser could be opened; the lesson is at http://127.0.0.1:9000/?from={A}", err)
 

@@ -1,12 +1,14 @@
 """Localhost HTTP server for the live chart page, SSE event stream, component overview, and AI Teacher."""
 
+import contextlib
 import http.server
 import json
+import os
 import sys
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from meet_your_code import changes, learning, teach, teacher
+from meet_your_code import changes, learning, lessons, teach, teacher
 from meet_your_code.connections import ConnectionFailed, Mock
 from meet_your_code.state import PlanError
 
@@ -21,7 +23,7 @@ MAX_POST_BYTES = 64_000
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/teacher` and `/lesson-log` on localhost."""
+    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/latest.json`, `/teacher` and `/lesson-log` on localhost."""
 
     def _write_json(self, status: int, body: dict | bytes) -> None:
         """Write a JSON response with `status` and `Content-Type: application/json; charset=utf-8`."""
@@ -32,7 +34,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/events`, and allowlisted static assets."""
+        """Route GET requests for `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/latest.json`, `/events`, and allowlisted static assets."""
         # The request line as sent: self.path has leading slashes folded away.
         path = self.requestline.split()[1].partition("?")[0]
         if path == "/overview.json":
@@ -47,6 +49,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.changes()
         if path == "/learning.json":
             return self.learning()
+        if path == "/latest.json":
+            return self.latest()
         if path == "/events":
             if self.server.hub is None:
                 return self.send_error(404)
@@ -60,8 +64,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(file.read_bytes())
 
     def do_POST(self):
-        """Handle POST `/teacher` (explanations and Teach-Back) and POST `/lesson-log` (a merge question's answer or skip)."""
+        """Handle POST `/teacher` (explanations and Teach-Back), POST `/lesson-log` (a merge question's answer or skip) and POST `/latest.json` (a lesson tab closing)."""
         path = self.requestline.split()[1].partition("?")[0]
+        if path == "/latest.json":
+            return self.latest()
         if path == "/lesson-log" and self.server.teach_packet is not None:
             return self.lesson_log()
         if path != "/teacher" or self.server.teach_packet is None:
@@ -189,6 +195,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._write_json(500, {"error": f"could not read the learning log: {exc}"})
         return self._write_json(200, found)
 
+    def latest(self):
+        """The newest lesson range `lessons open` recorded for this checkout (#9347). An open lesson tab asks every
+        few seconds and shows a new one in place, so the browser never comes to the front; each ask is noted in a
+        file `lessons open` reads to tell whether a tab is open. POST is the tab saying it is closing."""
+        if self.server.lesson_dir is None:
+            return self.send_error(404)
+        polled = lessons.polled_file(self.server.lesson_dir)
+        if self.command == "POST":
+            # Sent as the tab closes. Another site could send it too: the worst it does is open a lesson tab.
+            with contextlib.suppress(FileNotFoundError):  # no tab ever asked: nothing to forget
+                os.utime(polled, (0, 0))
+            self.send_response(204)
+            return self.end_headers()
+        latest = lessons.latest_file(self.server.lesson_dir)
+        try:
+            start, end = latest.read_text().split()
+        except FileNotFoundError:  # no lesson opened for this checkout yet
+            start = end = None
+        except (OSError, ValueError) as exc:
+            return self._write_json(500, {"error": f"could not read {latest}: {exc}"})
+        try:
+            polled.touch()
+        except OSError as exc:
+            return self._write_json(500, {"error": f"could not note this tab in {polled}: {exc}"})
+        return self._write_json(200, {"from": start, "to": end})
+
     def events(self):
         """Stream newer state messages from the hub as Server-Sent Events with periodic keep-alives."""
         self.send_response(200)
@@ -233,7 +265,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.teach_packet = None
         self.teach_json = None
         self.teacher_connection = None
-        self.overview = self.git = None
+        self.overview = self.git = self.lesson_dir = None
 
     def _start(self, port):
         """Verify all static page assets exist, refuse port 80, and bind the server to 127.0.0.1."""
@@ -280,3 +312,6 @@ class OverviewServer(Server):
         # /changes.json maps a merge's files onto this payload, so it needs the parsed form and where it was drawn.
         self.overview = payload if isinstance(payload, dict) else json.loads(self.overview_json)
         self.git = git  # changes.snapshot as the payload was drawn, None outside git, or {"error": why}
+        # Where `lessons open` records the newest range and /latest.json notes when a lesson tab last asked.
+        git_dir = git and "error" not in git and lessons._git(git["root"], "rev-parse", "--absolute-git-dir")
+        self.lesson_dir = git_dir or None

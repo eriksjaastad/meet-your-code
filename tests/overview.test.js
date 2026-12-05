@@ -1,7 +1,7 @@
 // The overview page's modules as functions, then once in a real browser against `meet-your-code DIR`.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -40,6 +40,9 @@ import {
   renderOverview,
   renderPackages,
   safeUrl,
+  DOT_ICON,
+  markedTitle,
+  watchLatest,
 } from "../src/meet_your_code/page/overview.js";
 
 function samplePythonData() {
@@ -1671,6 +1674,143 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
   } finally {
     run.kill();
     await browser?.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("markedTitle counts unseen lessons in front of the title and drops the count at 0", () => {
+  assert.equal(markedTitle("Meet Your Code — demo", 2), "(2 new) Meet Your Code — demo");
+  assert.equal(markedTitle("(2 new) Meet Your Code — demo", 3), "(3 new) Meet Your Code — demo");
+  assert.equal(markedTitle("(3 new) Meet Your Code — demo", 0), "Meet Your Code — demo");
+});
+
+// Run watchLatest over `answers` (an Error is a refused connection), with `drawn` saying whether each redraw worked.
+async function watched(shown, answers, drawn = () => true) {
+  const asked = [];
+  const seen = [];
+  let next;
+  watchLatest(
+    (range) => (seen.push(`${range.from}..${range.to}`), drawn(seen.length)),
+    {
+      shown,
+      fetchFn: async (path) => {
+        asked.push(path);
+        const answer = answers.shift();
+        if (answer instanceof Error) throw answer;
+        return answer.status ? { status: 404, ok: false } : { status: 200, ok: true, json: async () => answer };
+      },
+      later: (tick) => (next = tick),
+    },
+  );
+  for (let i = 0; i < 8; i += 1) {
+    await new Promise((ok) => setImmediate(ok));
+    const tick = next;
+    next = undefined;
+    tick?.();
+  }
+  return { asked, seen };
+}
+
+test("watchLatest redraws only a range other than the one on show, rides out a restarting server and stops at a 404", async () => {
+  const { asked, seen } = await watched("a..b", [
+    { from: "a", to: "b" }, // the range the tab opened on: not new
+    new Error("connection refused"), // the server restarting for the next lesson
+    { from: "b", to: "c" },
+    { from: "b", to: "c" },
+    { status: 404 },
+  ]);
+  assert.deepEqual(seen, ["b..c"]);
+  assert.equal(asked.length, 5, "no ask after the 404");
+  assert.ok(asked.every((p) => p === "/latest.json"));
+});
+
+test("watchLatest catches up a tab opened on an older range, and tries a failed redraw again", async () => {
+  const newer = { from: "b", to: "c" };
+  assert.deepEqual((await watched("a..b", [newer, { status: 404 }])).seen, ["b..c"], "the first answer is already newer");
+  const { seen } = await watched("a..b", [newer, newer, newer, { status: 404 }], (n) => n > 1);
+  assert.deepEqual(seen, ["b..c", "b..c"], "the first redraw failed, the second worked, the third ask is quiet");
+});
+
+// #9347 in a real browser: a second lesson reaches the open tab by itself, `lessons open` does not open the browser
+// again, and while the tab is not looked at its title and favicon say so, until it is looked at.
+test("an open lesson tab shows the next lesson in place and marks it until viewed", { timeout: 120_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "myc-follow-"));
+  const home = mkdtempSync(join(tmpdir(), "myc-home-"));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home };
+  delete env.MEET_YOUR_CODE_MODEL;
+  delete env.ASBUILT_MODEL;
+  const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
+  const commit = (message) => (git("add", "-A"), git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message), git("rev-parse", "HEAD"));
+  const open = (from, to) => execFileSync("uv", ["run", "-q", "meet-your-code", "lessons", "open", dir, from, to], { env, timeout: 90_000 }).toString();
+  const source = (n) => `def main():\n    return ${n}\n\nif __name__ == "__main__":\n    main()\n`;
+  git("init", "-q");
+  writeFileSync(join(dir, "a.py"), source(1));
+  const first = commit("first");
+  writeFileSync(join(dir, "a.py"), source(2));
+  const second = commit("feat: Return two");
+  let browser;
+  try {
+    const url = open(first, second).trim();
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/\?from=/, "no tab was open, so the browser is asked");
+    browser = await chromium.launch({ args: ["--use-mock-keychain"] });
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    // The first draw's merge facts fail (as during a restart): the tab draws its range again at the next ask.
+    let failed = 0;
+    await page.route("**/changes.json*", (route) => (failed++ ? route.continue() : route.fulfill({ status: 503, body: "{}" })));
+    await page.goto(url);
+    const commits = page.locator(".ov-changes-commits li");
+    await commits.first().waitFor({ timeout: 15_000 });
+    assert.equal(failed, 2, "drawn once with the failure, then again");
+    assert.deepEqual(await commits.allInnerTexts(), ["feat: Return two"]);
+    const title = await page.title();
+    // The tester is in another tab.
+    const visible = (shown) =>
+      page.evaluate((shown) => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => !shown });
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (shown ? "visible" : "hidden") });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, shown);
+    await visible(false);
+    await page.waitForResponse((r) => r.url().endsWith("/latest.json"), { timeout: 10_000 });
+
+    writeFileSync(join(dir, "a.py"), source(3));
+    const third = commit("feat: Return three");
+    const said = open(second, third);
+    assert.doesNotMatch(said, /^http/m, "the open tab updates itself: the browser is not asked");
+    assert.match(said, /the open lesson tab shows/);
+
+    await page.locator(".ov-changes-commits li", { hasText: "feat: Return three" }).waitFor({ timeout: 30_000 });
+    assert.deepEqual(await commits.allInnerTexts(), ["feat: Return three"]);
+    assert.equal(new URL(page.url()).searchParams.get("to"), third);
+    await page.waitForFunction((t) => document.title === `(1 new) ${t}`, title, { timeout: 5_000 });
+    assert.equal(await page.locator('link[rel="icon"]').getAttribute("href"), DOT_ICON);
+    // A click on the redrawn page is handled once: the old page's listener went with it.
+    await page.locator('[data-tab="group:scripts"]').click();
+    await page.locator('[data-action="back"]').first().waitFor();
+
+    await visible(true);
+    assert.equal(await page.title(), title);
+    assert.equal(await page.locator('link[rel="icon"]').getAttribute("href"), "data:,");
+    assert.deepEqual(errors, []);
+
+    // Closing the tab tells the server, so the next lesson opens a tab again (in the background).
+    await page.goto("about:blank"); // leaving the page, as closing the tab does: both fire pagehide
+    const polled = join(dir, ".git", "meet-your-code-lessons.polled");
+    for (let i = 0; i < 50 && statSync(polled).mtimeMs !== 0; i += 1) await new Promise((ok) => setTimeout(ok, 100));
+    writeFileSync(join(dir, "a.py"), source(4));
+    const fourth = commit("feat: Return four");
+    assert.match(open(third, fourth), /^http:\/\/127\.0\.0\.1:\d+\/\?from=/, "no tab is open now, so the browser is asked");
+  } finally {
+    await browser?.close();
+    try {
+      const pid = Number(readFileSync(join(dir, ".git", "meet-your-code-lessons.server"), "utf8").split(" ")[1]);
+      if (pid) process.kill(pid);
+    } catch {
+      // no server was started, or it already stopped
+    }
     rmSync(dir, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
   }

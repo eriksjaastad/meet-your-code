@@ -191,8 +191,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def taught(self):
         """Note the parts the lesson `{"from", "to"}` taught as new, once its page shows it (#9349), or the one part
-        `{"part": id}` whose lesson was asked for on the page (#9352), in the record on this computer that tells the
-        next lesson what is already taught."""
+        `{"part": id, "at": commit}` whose lesson was shown on a page drawn from `at` (#9352), in the record on this
+        computer that tells the next lesson what is already taught. 409 when `at` is not this server's code."""
         snap = self.server.git
         if snap is None or "error" in snap:  # a lesson needs the repository the overview was drawn from
             return self.send_error(404)
@@ -201,9 +201,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         try:
             if "part" in data:
-                result = taught.note(snap, self.server.overview, data["part"])
+                result = taught.note(snap, self.server.overview, data["part"], data.get("at"))
             else:
                 result = taught.record(snap, self.server.overview, data.get("from"), data.get("to"))
+        except learning.Stale as exc:
+            return self._write_json(409, {"error": str(exc)})
         except PlanError as exc:
             return self._write_json(400, {"error": str(exc)})
         except OSError as exc:

@@ -1640,9 +1640,10 @@ export function postTaught(body) {
   return postJson("/taught", body);
 }
 
-/** POST that part `id`'s lesson was shown on the page (#9352), so "From where I left off" moves past it. */
-export function postNote(id) {
-  return postJson("/taught", { part: id });
+/** POST that part `id`'s lesson was shown on a page drawn from commit `at` (#9352), so "From where I left off" moves
+ * past it; a server now on other code refuses it. */
+export function postNote(id, at) {
+  return postJson("/taught", { part: id, at });
 }
 
 /** POST a merge question's answer or skip to the learning log (#9327); a refusal keeps the server's other fields. */
@@ -1670,8 +1671,8 @@ async function postJson(path, body) {
 
 /** Mount the interactive overview page into DOM element `root` and wire click navigation over `data`.
  * `asked` turns on asking for teaching on the page (#9352): {} for the whole app and one part, plus, where this
- * computer keeps a record of what was taught, `progress()` (a fresh /taught.json), `note(id)` (a lesson seen) and
- * `parts` (/taught.json as the page loaded) for "From where I left off". */
+ * computer keeps a record of what was taught, `progress()` (a fresh /taught.json), `note(id)` (a lesson seen), and
+ * `parts` and `at` (/taught.json as the page loaded) or `error` (why it could not be read) for "From where I left off". */
 export function createApp(root, data, teach = undefined, post = postTeacher, modes = modeStore, changes = undefined, postLog = postLessonLog, learn = undefined, asked = undefined) {
   let state = { ...initialState(data), mode: modes.get() };
   let lit = new Set(); // stays lit after Back, so the boxes are still marked while walking the components
@@ -1682,8 +1683,13 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
   // The "Am I learning?" view (#9328): undefined without a log to read (/try/), else whether it is open and what it read.
   let learning = learn ? {} : undefined;
   // Teaching asked for on the page (#9352): the record as last read, a walk through the lessons, the part picker.
-  let teaching = asked ? { leftOff: Boolean(asked.progress), parts: asked.parts } : undefined;
+  let teaching = asked
+    ? { leftOff: Boolean(asked.progress), parts: asked.parts, error: asked.error && `Could not tell where you left off: ${asked.error}` }
+    : undefined;
   const noted = new Set(); // lessons this page has noted as seen (or tried to), so each is sent once
+  let asking = 0; // bumped by every click, so a "From where I left off" answer that comes after another click is dropped
+  let waiting = false; // a hidden tab waits to be looked at before noting the lesson on show
+  const doc = globalThis.document;
 
   const field = (name) => root.querySelector?.(`[name="${name}"]`)?.value;
 
@@ -1703,11 +1709,24 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
     noteSeen();
   }
 
-  // A part's lesson on show is noted as taught (#9352), however it was opened, so "From where I left off" moves on.
-  // One that fails is said on the page and not sent again from it.
+  // A part's lesson on show is noted as taught (#9352), however it was opened, so "From where I left off" moves on:
+  // only while it is drawn on this page (not under "Am I learning?", not after a newer lesson replaced the page) and
+  // the tab is looked at. One that fails is said on the page and not sent again from it.
   async function noteSeen() {
-    const id = !state.pair && findLesson(teach, state)?.id;
-    if (!id || !asked?.note || noted.has(id)) return;
+    const id = !learning?.open && !state.pair && findLesson(teach, state)?.id;
+    if (!id || !asked?.note || noted.has(id) || root.isConnected === false) return;
+    if (doc?.hidden) {
+      if (waiting) return;
+      waiting = true;
+      const seen = () => {
+        if (doc.hidden) return;
+        doc.removeEventListener("visibilitychange", seen);
+        waiting = false;
+        noteSeen(); // whatever lesson is on show by then
+      };
+      doc.addEventListener("visibilitychange", seen);
+      return;
+    }
     noted.add(id);
     const reply = await asked.note(id);
     if (reply?.error) teaching = { ...teaching, noteError: reply.error };
@@ -1736,13 +1755,19 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
 
   // "From where I left off": read the record afresh, then walk every part not taught and unchanged since.
   async function leftOff() {
-    if (teaching.pending) return;
+    const mine = asking;
     teaching = { ...teaching, pending: true, said: null, error: null };
     draw();
     const found = await asked.progress();
+    if (mine !== asking || root.isConnected === false) return; // another click came first, or a newer lesson replaced the page
     teaching = { ...teaching, pending: false };
     if (found?.error || !found?.parts) {
       teaching.error = `Could not tell where you left off: ${found?.error || "the server sent no answer"}`;
+      draw();
+      return;
+    }
+    if (found.at !== asked.at) {
+      teaching.error = "This page shows older code than the folder has now: reload it to go on.";
       draw();
       return;
     }
@@ -1785,6 +1810,8 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
     if (!target) return;
     const action = target.getAttribute("data-action");
     const value = (name) => target.getAttribute(name);
+    asking += 1;
+    if (teaching?.pending) teaching = { ...teaching, pending: false };
     if (action === "explain") {
       const qid = value("data-question");
       const cur = talk[qid] || {};
@@ -2012,7 +2039,12 @@ export async function boot(root, search = globalThis.location?.search) {
     const changes = await loadChanges(search);
     // Teaching asked for on the page (#9352); "From where I left off" only where a record of what was taught is kept.
     const progress = await loadProgress();
-    const asked = progress === undefined ? {} : { progress: loadProgress, note: postNote, parts: progress.parts };
+    const asked =
+      progress === undefined
+        ? {}
+        : progress.error
+          ? { progress: loadProgress, error: progress.error }
+          : { progress: loadProgress, note: (id) => postNote(id, progress.at), parts: progress.parts, at: progress.at };
     const redraw = createApp(root, data, teach, postTeacher, modeStore, changes, postLessonLog, loadLearning, asked);
     const ok = !teach?.error && !changes?.error;
     // A lesson drawn whole that shows new parts is noted as taught once seen, so the next one marks them (#9349).

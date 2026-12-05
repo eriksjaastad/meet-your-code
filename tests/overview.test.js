@@ -551,6 +551,71 @@ test("Teach me walks the whole app in order, starts where you left off, and open
   assert.equal(html.includes("ov-tour"), false);
 });
 
+test("Teach me drops a late answer after another click and notes only a lesson drawn in a tab being looked at", async () => {
+  const data = samplePythonData();
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const DEMO = "component:python:demo";
+  const UTIL = "shared:python:sub/util.py";
+  const parts = { [DEMO]: null, [UTIL]: null };
+  let answer;
+  const notes = [];
+  const asked = { parts, at: "c".repeat(40), progress: () => new Promise((r) => (answer = r)), note: async (id) => (notes.push(id), { taught: [id] }) };
+  const start = (doc) => {
+    const saved = globalThis.document;
+    globalThis.document = doc;
+    try {
+      const made = fakeRoot();
+      createApp(made.root, data, lessonTeach(), async () => ({}), { get: () => "vibe", set() {} }, undefined, undefined, async () => ({ weeks: [] }), asked);
+      return made;
+    } finally {
+      globalThis.document = saved;
+    }
+  };
+
+  // Left off, then the whole app before its answer: the answer comes late and is dropped.
+  let { root, click } = start(undefined);
+  click({ "data-action": "teach-left-off" });
+  click({ "data-action": "teach-all" });
+  answer({ at: asked.at, parts: { [DEMO]: { at: asked.at }, [UTIL]: null } });
+  await tick();
+  assert.ok(root.innerHTML.includes("The whole app: part 1 of 2, demo"));
+
+  // Left off, then "Am I learning?": the lesson it would open is not drawn, so it is not noted.
+  ({ root, click } = start(undefined));
+  notes.length = 0;
+  click({ "data-action": "teach-left-off" });
+  click({ "data-action": "open-learning" });
+  answer({ at: asked.at, parts });
+  await tick();
+  assert.deepEqual(notes, []);
+  assert.equal(root.innerHTML.includes("ov-tour"), false);
+
+  // A server now on newer code: the page says reload, and walks nothing.
+  ({ root, click } = start(undefined));
+  click({ "data-action": "teach-left-off" });
+  answer({ at: "d".repeat(40), parts });
+  await tick();
+  assert.ok(root.innerHTML.includes("This page shows older code than the folder has now: reload it to go on."));
+  assert.equal(root.innerHTML.includes("ov-tour"), false);
+
+  // A hidden tab notes the lesson on show only once it is looked at, and a detached page notes nothing.
+  const listeners = new Set();
+  const doc = { hidden: true, addEventListener: (t, fn) => listeners.add(fn), removeEventListener: (t, fn) => listeners.delete(fn) };
+  ({ root, click } = start(doc));
+  notes.length = 0;
+  click({ "data-action": "teach-open", "data-part": DEMO });
+  await tick();
+  assert.deepEqual(notes, []);
+  doc.hidden = false;
+  for (const fn of [...listeners]) fn();
+  await tick();
+  assert.deepEqual(notes, [DEMO]);
+  root.isConnected = false;
+  click({ "data-action": "teach-open", "data-part": UTIL });
+  await tick();
+  assert.deepEqual(notes, [DEMO]);
+});
+
 test("Teach me says where you left off could not be read, says a failed note once, and is absent on /try/", async () => {
   const data = samplePythonData();
   const tick = () => new Promise((r) => setTimeout(r, 0));

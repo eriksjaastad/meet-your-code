@@ -11,7 +11,7 @@ from unittest import mock
 
 from test_changes import MergeCase, commit
 
-from meet_your_code import changes, overview, taught
+from meet_your_code import changes, learning, overview, taught
 from meet_your_code.server import OverviewServer
 
 ALL = ["component:python:alpha", "shared:python:helpers.py", "component:javascript:go", "shared:javascript:h.js"]
@@ -117,8 +117,8 @@ class OnDemandTest(TaughtCase):
 
     def test_a_part_seen_on_the_page_is_taught_until_its_files_change(self):
         self.assertFalse(any(self.taught(self.snap, self.payload).values()))
-        self.assertEqual(taught.note(self.snap, self.payload, "component:python:alpha"), {"taught": ["component:python:alpha"]})
-        self.assertEqual(taught.note(self.snap, self.payload, "component:python:alpha"), {"taught": []}, "seen again")
+        self.assertEqual(taught.note(self.snap, self.payload, "component:python:alpha", self.end), {"taught": ["component:python:alpha"]})
+        self.assertEqual(taught.note(self.snap, self.payload, "component:python:alpha", self.end), {"taught": []}, "seen again")
         [line] = self.lines()
         self.assertEqual((line["from"], line["to"], line["parts"], sorted(line["shapes"])), (self.end, self.end, ["component:python:alpha"], ["component:python:alpha"]))
         self.assertEqual([p for p, t in self.taught(self.snap, self.payload).items() if t], ["component:python:alpha"])
@@ -128,7 +128,7 @@ class OnDemandTest(TaughtCase):
     def test_a_part_seen_in_saved_edits_is_noted_at_their_saved_commit(self):
         (self.root / "beta.py").write_text("from helpers import shared\n\ndef main():\n    return shared() + 400\n")
         snap, payload = changes.snapshot(self.root), overview.build(self.root)
-        taught.note(snap, payload, "component:python:beta")
+        taught.note(snap, payload, "component:python:beta", taught.progress(snap, payload)["at"])
         [line] = self.lines()
         self.assertNotEqual(line["to"], self.end)
         self.assertEqual(changes._git(self.root, "rev-parse", f"{line['to']}^{{tree}}").strip(), snap["tree"])
@@ -139,10 +139,23 @@ class OnDemandTest(TaughtCase):
     def test_a_merge_lesson_counts_as_seen_and_an_unknown_part_is_refused(self):
         taught.record(self.snap, self.payload, self.start, self.end)
         self.assertEqual({p for p, t in self.taught(self.snap, self.payload).items() if t}, set(ALL))
-        self.assertEqual(taught.note(self.snap, self.payload, "component:python:alpha"), {"taught": []})
+        self.assertEqual(taught.note(self.snap, self.payload, "component:python:alpha", self.end), {"taught": []})
         with self.assertRaisesRegex(changes.PlanError, "no part"):
-            taught.note(self.snap, self.payload, "component:python:nope")
+            taught.note(self.snap, self.payload, "component:python:nope", self.end)
         self.assertEqual(len(self.lines()), 1)
+
+    def test_a_page_drawn_from_older_code_notes_nothing(self):
+        # The page was drawn at self.end; the server now shows a newer commit, then newer saved edits on it.
+        _, snap, payload = self.change("beta.py", "from helpers import shared\n\ndef main():\n    return shared() + 7\n", "feat: Seven")
+        with self.assertRaisesRegex(learning.Stale, "reload"):
+            taught.note(snap, payload, "component:python:beta", self.end)
+        drawn = taught.progress(snap, payload)["at"]
+        (self.root / "beta.py").write_text("from helpers import shared\n\ndef main():\n    return shared() + 7000\n")
+        edited = changes.snapshot(self.root), overview.build(self.root)
+        with self.assertRaises(learning.Stale):
+            taught.note(*edited, "component:python:beta", drawn)
+        self.assertFalse((self.home / "taught.jsonl").exists())
+        self.assertEqual(taught.note(*edited, "component:python:beta", taught.progress(*edited)["at"]), {"taught": ["component:python:beta"]})
 
 
 class TaughtServerTest(TaughtCase):
@@ -178,12 +191,17 @@ class TaughtServerTest(TaughtCase):
 
     def test_a_part_noted_on_one_server_is_taught_on_the_next_and_outside_git_there_is_no_record(self):
         server = self.serve(self.snap, self.payload)
-        self.assertEqual(self.ask(server, "POST", "/taught", {"part": "shared:python:helpers.py"}), (200, {"taught": ["shared:python:helpers.py"]}))
-        self.assertEqual(self.ask(server, "POST", "/taught", {"part": "nope"})[0], 400)
+        self.assertEqual(self.ask(server, "POST", "/taught", {"part": "shared:python:helpers.py", "at": self.end}), (200, {"taught": ["shared:python:helpers.py"]}))
+        self.assertEqual(self.ask(server, "POST", "/taught", {"part": "nope", "at": self.end})[0], 400)
         status, found = self.ask(self.serve(self.snap, self.payload), "GET", "/taught.json")
         self.assertEqual(status, 200)
         self.assertEqual([p for p, t in found["parts"].items() if t], ["shared:python:helpers.py"])
-        self.assertEqual(found["parts"]["shared:python:helpers.py"]["at"], self.end)
+        self.assertEqual((found["at"], found["parts"]["shared:python:helpers.py"]["at"]), (self.end, self.end))
+        _, snap, payload = self.change("beta.py", "from helpers import shared\n\ndef main():\n    return shared() + 7\n", "feat: Seven")
+        status, said = self.ask(self.serve(snap, payload), "POST", "/taught", {"part": "component:python:beta", "at": self.end})
+        self.assertEqual(status, 409, "a page left open from before the restart")
+        self.assertIn("reload", said["error"])
+        self.assertEqual(len(self.lines()), 1)
         outside = self.serve(None, self.payload)
         self.assertEqual(self.ask(outside, "GET", "/taught.json")[0], 404)
         self.assertEqual(self.ask(outside, "POST", "/taught", {"part": "shared:python:helpers.py"})[0], 404)

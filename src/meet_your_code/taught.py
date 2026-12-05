@@ -126,11 +126,13 @@ def drawn_commit(snap, payload):
 
 
 def progress(snap, payload):
-    """{"parts": {id: {"at", "date"} or None}} for every part in the overview, against the code it shows: which are
-    taught and unchanged since, so "from where I left off" starts at the first that is not (#9352)."""
+    """{"at": commit, "parts": {id: {"at", "date"} or None}} for every part in the overview, against the code it shows
+    (`at`, its drawn_commit; None with nothing committed): which are taught and unchanged since, so "from where I left
+    off" starts at the first that is not (#9352). The page sends `at` back with each note, so a page drawn from other
+    code than this server's is never noted as taught."""
     ids = [part_id(p) for p in changes.parts(payload)]
     end = drawn_commit(snap, payload)
-    return {"parts": dict.fromkeys(ids) if end is None else _status(snap, payload, ids, end)}
+    return {"at": end, "parts": dict.fromkeys(ids) if end is None else _status(snap, payload, ids, end)}
 
 
 def record(snap, payload, start, end):
@@ -167,15 +169,19 @@ def record(snap, payload, start, end):
     return {"taught": new}
 
 
-def note(snap, payload, pid):
+def note(snap, payload, pid, at):
     """Note one part's lesson as shown on the page (#9352), at the commit the overview shows; returns {"taught": [ids]}.
-    Its line has that commit as both `from` and `to`. A part already taught and unchanged since is not noted again."""
+    Its line has that commit as both `from` and `to`. A part already taught and unchanged since is not noted again.
+    `at` is the commit the page was drawn from (progress' `at`): a page left open from before this server's code (a
+    new commit, new saved edits) showed other code, so nothing is noted and learning.Stale says why."""
     current = next((p for p in changes.parts(payload) if part_id(p) == pid), None)
     if current is None:
         raise changes.PlanError(f"no part {pid!r} in this overview")
     end = drawn_commit(snap, payload)
     if end is None:
         raise changes.PlanError("nothing is committed or saved here yet, so a lesson cannot be noted")
+    if at != end:
+        raise learning.Stale("this page shows older code than the folder has now: reload it to go on")
     root = str(Path(snap["root"]).resolve())
     file = path()
     file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

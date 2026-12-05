@@ -6,8 +6,8 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from meet_your_code import changes, teach, teacher
-from meet_your_code.connections import ConnectionFailed
+from meet_your_code import changes, learning, teach, teacher
+from meet_your_code.connections import ConnectionFailed, Mock
 from meet_your_code.state import PlanError
 
 PAGE = Path(__file__).with_name("page")
@@ -21,7 +21,7 @@ MAX_POST_BYTES = 64_000
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, and `/teacher` on localhost."""
+    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/teacher` and `/lesson-log` on localhost."""
 
     def _write_json(self, status: int, body: dict | bytes) -> None:
         """Write a JSON response with `status` and `Content-Type: application/json; charset=utf-8`."""
@@ -58,34 +58,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(file.read_bytes())
 
     def do_POST(self):
-        """Handle POST `/teacher` requests for interactive explanations and Teach-Back verification."""
+        """Handle POST `/teacher` (explanations and Teach-Back) and POST `/lesson-log` (a merge question's answer or skip)."""
         path = self.requestline.split()[1].partition("?")[0]
+        if path == "/lesson-log" and self.server.teach_packet is not None:
+            return self.lesson_log()
         if path != "/teacher" or self.server.teach_packet is None:
             return self.send_error(404)
-        # Another site open in the browser may POST here: a JSON content type forces the
-        # browser to ask first (this server never answers yes), and a sent Origin must be ours.
-        kind = (self.headers.get("Content-Type") or "").partition(";")[0].strip().lower()
-        origin = self.headers.get("Origin")
-        if kind != "application/json" or (
-            origin is not None and origin not in {f"http://{h}" for h in self.server.hosts}
-        ):
-            return self.send_error(403)
-        length = 0
-        try:
-            length = int(self.headers.get("Content-Length") or "0")
-        except ValueError:
-            length = -1
-        if length <= 0 or length > MAX_POST_BYTES:
-            return self._write_json(400, {"error": "invalid request body size"})
-        data = None
-        try:
-            raw = self.rfile.read(length)
-            data = json.loads(raw.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            data = None
-        if not isinstance(data, dict):
-            return self._write_json(400, {"error": "request body must be a JSON object"})
-
+        data = self._read_json()
+        if data is None:
+            return
         action = data.get("action", "explain")
         question_id = data.get("question_id", "secrets")
         try:
@@ -113,6 +94,62 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._write_json(400, {"error": str(exc)})
         return self._write_json(200, result)
 
+    def _read_json(self):
+        """The request's JSON object, or None after answering 403 or 400 for it.
+        Another site open in the browser may POST here: a JSON content type forces the browser to ask
+        first (this server never answers yes), and a sent Origin must be ours."""
+        kind = (self.headers.get("Content-Type") or "").partition(";")[0].strip().lower()
+        origin = self.headers.get("Origin")
+        if kind != "application/json" or (
+            origin is not None and origin not in {f"http://{h}" for h in self.server.hosts}
+        ):
+            self.send_error(403)
+            return None
+        length = 0
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = -1
+        if length <= 0 or length > MAX_POST_BYTES:
+            self._write_json(400, {"error": "invalid request body size"})
+            return None
+        data = None
+        try:
+            raw = self.rfile.read(length)
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            self._write_json(400, {"error": "request body must be a JSON object"})
+            return None
+        return data
+
+    def lesson_log(self):
+        """Log a merge question's answer or skip to the learning log on this computer (#9327). An answer is
+        coached first by the same teach-back check as Practice your answer, offline whatever MEET_YOUR_CODE_MODEL
+        says, so nothing leaves the computer; its counts are what is logged."""
+        snap = self.server.git
+        if snap is None or "error" in snap:  # merge lessons need the repository the overview was drawn from
+            return self.send_error(404)
+        data = self._read_json()
+        if data is None:
+            return
+
+        def coach(question_id, answer):
+            return teacher.check_teach_back(self.server.teach_packet, question_id, answer, connection=Mock())
+
+        try:
+            result = learning.record(self.server.teach_packet, Path(snap["root"]).resolve(), snap.get("head"), data, coach)
+        except learning.AlreadyAsked as exc:
+            return self._write_json(409, {"error": str(exc), "asked": exc.asked})
+        except learning.Stale as exc:
+            return self._write_json(409, {"error": str(exc)})
+        except (PlanError, ConnectionFailed) as exc:
+            return self._write_json(400, {"error": str(exc)})
+        except OSError as exc:
+            return self._write_json(500, {"error": f"could not write the learning log: {exc}"})
+        return self._write_json(200, result)
+
     def changes(self):
         """What the merge `?from=SHA&to=SHA` changed, from git in the project folder (#9326); 404 outside git,
         500 with git's reason when git could not be read as the overview was drawn."""
@@ -127,6 +164,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             found = changes.changes(snap, self.server.overview, start, end)
         except PlanError as exc:
             return self._write_json(400, {"error": str(exc)})
+        # The range the answer is logged under, and whether this merge's question was already answered or skipped.
+        try:
+            asked = learning.asked(Path(snap["root"]).resolve(), start, end)
+        except OSError as exc:
+            asked = {"error": f"could not read the learning log: {exc}"}
+        found.update({"from": start, "to": end, "asked": asked})
         return self._write_json(200, found)
 
     def events(self):
@@ -195,7 +238,7 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 class OverviewServer(Server):
-    """Serve the component overview page, `/overview.json`, `/teach.json`, `/changes.json`, and POST `/teacher` on localhost only."""
+    """Serve the component overview page, `/overview.json`, `/teach.json`, `/changes.json`, and POST `/teacher` and `/lesson-log` on localhost only."""
 
     def __init__(self, port, payload, teach_packet=None, teacher_connection=None, git=None):
         self.files = {

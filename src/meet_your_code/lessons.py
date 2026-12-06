@@ -105,21 +105,29 @@ def hook_path(cwd=".", name="post-merge"):
 
 def command():
     """How the hook calls Meet Your Code. A copy uvx runs lives in uv's cache, which `uv cache prune` or `uv cache
-    clean` deletes, so the hook runs it through uvx from the same source, which fetches it again when it is gone;
-    otherwise the installed command, else `uv run` from this source checkout."""
-    uv = os.environ.get("UV") or shutil.which("uv") or str(Path.home() / ".local/bin/uv")  # uv sets UV for what it runs
-    source = _uv_cache_source(uv)
-    if source:
-        return [uv, "tool", "run", "--from", source, "meet-your-code"]  # `uv tool run` is uvx
+    clean` deletes, so when the install records the very code installed (a git commit, a version from the package
+    index, a folder here) the hook runs that again through uvx, which fetches it when it is gone. A moving source
+    (a branch's zip archive) is never fetched again behind the user's back: the hook runs the cached copy and says
+    plainly once it is gone (_check). Otherwise the installed command, else `uv run` from this source checkout."""
+    uv = _uv()
+    found = uv_cache_install(uv)
+    if found and found["pinned"]:
+        return [uv, "tool", "run", "--from", found["pinned"], "meet-your-code"]  # `uv tool run` is uvx
     installed = shutil.which("meet-your-code")
     if installed:
         return [str(Path(installed).absolute())]  # not resolved: a uv tool link survives upgrades
     return [uv, "run", "--project", str(Path(__file__).resolve().parents[2]), "meet-your-code"]
 
 
-def _uv_cache_source(uv):
-    """What uvx was given to run this copy, when this copy runs from uv's cache; None otherwise. The source is the
-    install's PEP 610 record (direct_url.json), else this version from the package index."""
+def _uv():
+    """The uv to run; uv sets UV to itself for what it runs."""
+    return os.environ.get("UV") or shutil.which("uv") or str(Path.home() / ".local/bin/uv")
+
+
+def uv_cache_install(uv):
+    """How uvx was asked for this copy, when it runs from uv's cache; None otherwise. From the install's PEP 610
+    record (direct_url.json): "pinned", a source uvx fetches as the same code (None when the record pins none);
+    "asked", the source as installed, for `uvx --from <asked> meet-your-code`; "needs", what the hook must find."""
     try:
         cache = subprocess.run([uv, "cache", "dir"], capture_output=True, text=True, timeout=20, check=True).stdout.strip()
     except (OSError, subprocess.SubprocessError):  # governance: allow-silent SF002: no uv to ask means no uv cache to run from
@@ -132,21 +140,39 @@ def _uv_cache_source(uv):
     except ValueError:
         found = {}
     url = found.get("url")
-    if not url:
-        return f"meet-your-code=={dist.version}"
+    if not url:  # from the package index, whose versions never change
+        return {"pinned": f"meet-your-code=={dist.version}", "asked": "meet-your-code", "needs": []}
+    sub = found.get("subdirectory")
     if "vcs_info" in found:
         vcs = found["vcs_info"]
-        revision = vcs.get("requested_revision")
-        return f"{vcs['vcs']}+{url}" + (f"@{revision}" if revision else "")
-    if "dir_info" in found:
-        return url2pathname(urlparse(url).path)
-    return url
+        commit, revision = vcs.get("commit_id"), vcs.get("requested_revision")
+        tail = f"#subdirectory={sub}" if sub else ""
+        return {
+            "pinned": commit and f"{vcs['vcs']}+{url}@{commit}{tail}",  # the commit, never the branch it was asked by
+            "asked": f"{vcs['vcs']}+{url}" + (f"@{revision}" if revision else "") + tail,
+            "needs": [("command", vcs["vcs"])],
+        }
+    if "dir_info" in found:  # a folder on this machine: the user's own files
+        folder = url2pathname(urlparse(url).path)
+        project = str(Path(folder) / sub) if sub else folder
+        return {"pinned": project, "asked": project, "needs": [("dir", project)]}
+    tail = f"#subdirectory={sub}" if sub else ""
+    return {"pinned": None, "asked": url + tail, "needs": []}  # uv records no archive hash and takes none in --from
 
 
-def _check(program):
-    """The hook line that says plainly, instead of doing nothing, when the program it runs (shell-quoted) is gone."""
-    gone = f"meet-your-code: no lesson, {program} is gone. Run `meet-your-code lessons on` here again to mend the hook."
-    return f"[ -x {program} ] || {{ echo {shlex.quote(gone)} >&2; exit 0; }}"
+def _check(run, found):
+    """The hook lines that say plainly, instead of doing nothing, when what the hook runs is gone, with how to mend
+    it the way this copy was installed. A source uvx fetches over the network is not checked: its error is in the log."""
+    again = f"uvx --from {shlex.quote(found['asked'])} meet-your-code" if found else " ".join(shlex.quote(p) for p in run)
+    tests = [(f"[ -x {shlex.quote(run[0])} ]", run[0])]
+    for kind, what in found["needs"] if found and run[1:3] == ["tool", "run"] else []:
+        test = f"command -v {shlex.quote(what)} >/dev/null" if kind == "command" else f"[ -d {shlex.quote(what)} ]"
+        tests.append((test, what))
+    lines = []
+    for test, what in tests:
+        said = f"meet-your-code: no lesson, {what} is gone. To mend the hook, run this in the project: {again} lessons on"
+        lines.append(f"{test} || {{ echo {shlex.quote(said)} >&2; exit 0; }}")
+    return "\n".join(lines)
 
 
 def _ours(path):
@@ -199,7 +225,7 @@ def install(cwd, values):
         )
     insist.set_review(git_dir, values["review"])  # before any hook is written: if it fails, nothing has changed
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(HOOKS[trigger].format(marker=MARKER, check=_check(shlex.quote(run[0])), command=line))
+    path.write_text(HOOKS[trigger].format(marker=MARKER, check=_check(run, uv_cache_install(_uv())), command=line))
     path.chmod(0o755)
     problem = _hook_problem(cwd, path)
     if problem:  # the trigger in force stays until the new one works

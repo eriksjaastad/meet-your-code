@@ -136,47 +136,91 @@ class LessonsHookTest(unittest.TestCase):
             self.assertEqual(lessons.main(["on", "--insistence", "reminder"]), 0)
         self.assertIn("a change worth teaching gets a lesson: keep a reminder until I look.", out.getvalue())
 
-    def test_a_hook_whose_program_is_gone_says_so(self):
-        gone = self.repo / "gone dir" / "meet-your-code"  # as a uv cache prune leaves an old uvx path
-        with mock.patch.object(lessons, "command", return_value=[str(gone)]):
-            self.assertEqual(quiet(lessons.turn_on, self.repo)[0], 0)
+    def run_hook(self):
         git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one")
         git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "two")
         git(self.repo, "update-ref", "ORIG_HEAD", "HEAD^")
         ran = subprocess.run(["sh", str(self.hook)], cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(ran.returncode, 0)
-        self.assertIn(f"meet-your-code: no lesson, '{gone}' is gone. Run `meet-your-code lessons on` here again", ran.stderr)
+        return ran.stderr
+
+    def test_a_pruned_uvx_copy_says_so_and_how_to_mend_it_as_installed(self):
+        gone = self.repo / "gone dir" / "meet-your-code"  # as a uv cache prune leaves a branch zip's uvx copy
+        zip_url = "https://github.com/eriksjaastad/meet-your-code/archive/refs/heads/main.zip"
+        with (
+            mock.patch.object(lessons, "command", return_value=[str(gone)]),
+            mock.patch.object(lessons, "uv_cache_install", return_value={"pinned": None, "asked": zip_url, "needs": []}),
+        ):
+            self.assertEqual(quiet(lessons.turn_on, self.repo)[0], 0)
+        self.assertEqual(self.run_hook(), f"meet-your-code: no lesson, {gone} is gone. To mend the hook, run this in the "
+                                          f"project: uvx --from {zip_url} meet-your-code lessons on\n")
+
+    def test_a_pinned_source_whose_git_is_gone_says_so(self):
+        found = {"pinned": f"git+https://example.com/r.git@{A}", "asked": "git+https://example.com/r.git",
+                 "needs": [("command", "no-such-git-x")]}
+        with (
+            mock.patch.object(lessons, "command", return_value=["/bin/sh", "tool", "run", "--from", found["pinned"], "x"]),
+            mock.patch.object(lessons, "uv_cache_install", return_value=found),
+        ):
+            self.assertEqual(quiet(lessons.turn_on, self.repo)[0], 0)
+        self.assertEqual(self.run_hook(), "meet-your-code: no lesson, no-such-git-x is gone. To mend the hook, run this in "
+                                          "the project: uvx --from git+https://example.com/r.git meet-your-code lessons on\n")
+
+    def test_an_installed_copy_that_is_gone_names_itself_to_mend_the_hook(self):
+        gone = self.repo / "bin" / "meet-your-code"
+        with (
+            mock.patch.object(lessons, "command", return_value=[str(gone)]),
+            mock.patch.object(lessons, "uv_cache_install", return_value=None),
+        ):
+            self.assertEqual(quiet(lessons.turn_on, self.repo)[0], 0)
+        self.assertIn(f"run this in the project: {gone} lessons on\n", self.run_hook())
 
 
 class HookCommandTest(unittest.TestCase):
-    """command(): a copy uvx runs from uv's cache is run again through uvx from the same source (#9370)."""
+    """command(): a copy uvx runs from uv's cache runs again through uvx only when its source pins the same code (#9370)."""
 
     def source(self, direct_url, cache=None):
+        """command() and uv_cache_install() for a copy whose direct_url.json holds `direct_url` (None: no record)."""
         cache = Path(sys.prefix).parent if cache is None else cache
         dist = mock.Mock(version="1.2.3")
-        dist.read_text.return_value = direct_url
+        dist.read_text.return_value = None if direct_url is None else json.dumps(direct_url)
         done = subprocess.CompletedProcess([], 0, stdout=f"{cache}\n")
         with (
             mock.patch.object(lessons.subprocess, "run", return_value=done),
             mock.patch.object(lessons.importlib.metadata, "distribution", return_value=dist),
             mock.patch.dict(os.environ, {"UV": "/bin/uv"}),
         ):
-            return lessons.command()
+            return lessons.command(), lessons.uv_cache_install("/bin/uv")
 
-    def test_a_copy_in_the_uv_cache_runs_through_uvx_from_its_source(self):
+    def test_a_pinned_source_runs_through_uvx_as_the_same_code(self):
+        r = "https://example.com/r.git"
+        run, found = self.source({"url": r, "vcs_info": {"vcs": "git", "requested_revision": "main", "commit_id": A}})
+        self.assertEqual(run, ["/bin/uv", "tool", "run", "--from", f"git+{r}@{A}", "meet-your-code"])  # the commit, not main
+        self.assertEqual((found["asked"], found["needs"]), (f"git+{r}@main", [("command", "git")]))
+        run, found = self.source({"url": r, "vcs_info": {"vcs": "git", "commit_id": A}, "subdirectory": "pkg"})
+        self.assertEqual((run[4], found["asked"]), (f"git+{r}@{A}#subdirectory=pkg", f"git+{r}#subdirectory=pkg"))
+        run, found = self.source({"url": "file:///src/my%20code", "dir_info": {"editable": True}, "subdirectory": "py"})
+        self.assertEqual((run[4], found["needs"]), ("/src/my code/py", [("dir", "/src/my code/py")]))
+        self.assertEqual(self.source(None)[0][4], "meet-your-code==1.2.3")  # the package index never changes a version
+
+    def test_a_moving_source_is_never_fetched_again(self):
         zip_url = "https://github.com/eriksjaastad/meet-your-code/archive/refs/heads/main.zip"
-        self.assertEqual(self.source(json.dumps({"url": zip_url, "archive_info": {}})),
-                         ["/bin/uv", "tool", "run", "--from", zip_url, "meet-your-code"])
-        vcs = {"url": "https://example.com/r.git", "vcs_info": {"vcs": "git", "requested_revision": "v1", "commit_id": A}}
-        self.assertEqual(self.source(json.dumps(vcs))[4], "git+https://example.com/r.git@v1")
-        self.assertEqual(self.source(json.dumps({"url": "file:///src/my%20code", "dir_info": {}}))[4], "/src/my code")
-        self.assertEqual(self.source(None)[4], "meet-your-code==1.2.3")  # from the package index
+        branch = {"url": "https://example.com/r.git", "vcs_info": {"vcs": "git", "requested_revision": "main"}}
+        for record, asked in (
+            ({"url": zip_url, "archive_info": {}}, zip_url),
+            ({"url": zip_url, "archive_info": {}, "subdirectory": "py"}, f"{zip_url}#subdirectory=py"),
+            (branch, "git+https://example.com/r.git@main"),  # no commit recorded: nothing to pin
+        ):
+            run, found = self.source(record)
+            self.assertNotIn("tool", run)  # the cached copy itself, said plainly once it is gone
+            self.assertEqual((found["pinned"], found["asked"]), (None, asked))
 
     def test_a_copy_outside_the_uv_cache_runs_as_before(self):
         elsewhere = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        found = self.source(json.dumps({"url": "https://example.com/a.zip", "archive_info": {}}), cache=elsewhere)
-        self.assertNotIn("tool", found)
-        self.assertTrue(found[-1].endswith("meet-your-code"), found)
+        run, found = self.source({"url": "https://example.com/a.zip", "archive_info": {}}, cache=elsewhere)
+        self.assertIsNone(found)
+        self.assertNotIn("tool", run)
+        self.assertTrue(run[-1].endswith("meet-your-code"), run)
 
 
 class LessonUrlTest(unittest.TestCase):

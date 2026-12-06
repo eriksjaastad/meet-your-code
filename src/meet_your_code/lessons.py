@@ -157,6 +157,7 @@ def install(cwd, values):
             "To have lessons too, add this line to it:\n"
             f'  {line} lessons open "$(git rev-parse --show-toplevel)" "$(git rev-parse {start})" "$(git rev-parse HEAD)" &'
         )
+    insist.set_review(git_dir, values["review"])  # before any hook is written: if it fails, nothing has changed
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(HOOKS[trigger].format(marker=MARKER, command=line))
     path.chmod(0o755)
@@ -167,7 +168,6 @@ def install(cwd, values):
         other_path = hook_path(cwd, name)
         if other != trigger and _ours(other_path):  # one trigger at a time, so a change is taught once
             other_path.unlink()  # governance: allow-delete DS001: removes only a hook carrying our marker, which lessons on wrote and can rewrite
-    insist.set_review(git_dir, values["review"])  # first: it can fail (launchd, not macOS), and then nothing changes
     stopped = _stop_watcher(git_dir)
     _state(git_dir, "trigger").write_text(f"{trigger}\n")
     _state(git_dir, "threshold").write_text(f"{values['threshold']}\n")

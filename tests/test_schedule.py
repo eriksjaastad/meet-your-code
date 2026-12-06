@@ -421,6 +421,29 @@ class PresetTest(ScheduleCase):
         self.assertEqual(schedule.settings(self.repo)["daily"], schedule.DAILY)
         self.assertEqual(lessons.settings(self.repo)["preset"], "study-session")
 
+    def test_a_failed_hand_over_while_changing_trigger_leaves_hooks_and_settings_as_they_were(self):
+        self.on(trigger="commit", preset="as-it-happens")
+        hooks = self.repo / ".git" / "hooks"
+        before = lessons.settings(self.repo)
+        with mock.patch.object(schedule, "_launchctl", return_value=(5, "Input/output error")):
+            with self.assertRaises(OSError):
+                lessons.turn_on(self.repo, preset="study-session")  # merge trigger, daily review
+        self.assertTrue((hooks / "post-commit").exists(), "the commit hook is still there")
+        self.assertFalse((hooks / "post-merge").exists(), "no merge hook was written")
+        after = lessons.settings(self.repo)
+        self.assertEqual(after, before)
+        self.assertIsNone(after["problem"])
+
+    def test_a_weekly_review_shows_in_the_settings_and_the_preset_still_matches_by_daily(self):
+        self.on(preset="study-session")
+        schedule.set_review(self.repo, "weekly", day="fri", time="17:00", at=at(4, 9))
+        found = lessons.settings(self.repo)
+        self.assertEqual((found["review"], found["preset"]), ("daily+weekly", "study-session"))
+        schedule.set_review(self.repo, "daily")
+        self.assertEqual(lessons.settings(self.repo)["review"], "weekly")
+        self.on()  # keeps what is set
+        self.assertEqual((schedule.settings(self.repo)["daily"], schedule.settings(self.repo)["weekly"]), (None, "fri 17:00"))
+
     def test_a_failed_review_hand_over_changes_no_other_setting(self):
         self.on(preset="finished-features")
         with mock.patch.object(schedule, "_launchctl", return_value=(5, "Input/output error")):

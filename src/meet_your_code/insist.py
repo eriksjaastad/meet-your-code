@@ -20,7 +20,8 @@ WORDINGS = {
     "question": "What's the code behind the change you just made?",
 }
 # Whether the day's quiet changes come back as a review (#9351 owns the schedule; see set_review).
-REVIEWS = ("off", "daily")
+# A preset sets only the daily review; a weekly one set with `lessons review weekly` shows too, never changed here.
+REVIEWS = ("off", "daily", "weekly", "daily+weekly")
 PRESETS = {
     "as-it-happens": {
         "name": "As it happens",
@@ -69,7 +70,8 @@ def read(git_dir):
         path = state_file(git_dir, name)
         word = path.read_text().strip() if path.exists() else ""
         found[name] = word if word in SAVED[name] else PRESETS[DEFAULT_PRESET][name]
-    found["review"] = "daily" if schedule.settings(git_dir)["daily"] else "off"
+    scheduled = schedule.settings(git_dir)
+    found["review"] = "+".join(k for k in ("daily", "weekly") if scheduled[k]) or "off"
     return found
 
 
@@ -85,10 +87,10 @@ def set_review(git_dir, review):
     flags reads "daily" back from the schedule, so it never undoes a review set with `lessons review`."""
     from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
 
-    on = bool(schedule.settings(git_dir)["daily"])
-    if review == "daily" and not on:
+    on, want = bool(schedule.settings(git_dir)["daily"]), "daily" in review
+    if want and not on:
         schedule.set_review(git_dir, "daily", time=schedule.DAILY)
-    elif review == "off" and on:
+    elif on and not want:
         schedule.set_review(git_dir, "daily")
 
 
@@ -119,7 +121,12 @@ def resolve(asked, saved):
 
 def preset_of(values):
     """The preset whose every field matches `values`, or None when they are a custom mix."""
-    return next((key for key, p in PRESETS.items() if all(p[name] == values.get(name) for name in FIELDS)), None)
+    def same(p, name):  # a preset says only whether the daily review is on, whatever weekly one is set too
+        if name == "review":
+            return ("daily" in p["review"]) == ("daily" in str(values.get("review")))
+        return p[name] == values.get(name)
+
+    return next((key for key, p in PRESETS.items() if all(same(p, name) for name in FIELDS)), None)
 
 
 def remind(git_dir, start, end, session=None):

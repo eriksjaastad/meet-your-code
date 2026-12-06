@@ -5,6 +5,7 @@ as insistently as insist.py says (#9356)."""
 import argparse
 import contextlib
 import fcntl
+import importlib.metadata
 import json
 import os
 import re
@@ -17,8 +18,8 @@ import sys
 import time
 import webbrowser
 from pathlib import Path
-from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.parse import urlencode, urlparse
+from urllib.request import url2pathname, urlopen
 
 from meet_your_code import insist, schedule, worth
 from meet_your_code.insist import state_file as _state
@@ -48,6 +49,7 @@ from=$(git rev-parse -q --verify ORIG_HEAD) || exit 0
 to=$(git rev-parse -q --verify HEAD) || exit 0
 [ "$from" = "$to" ] && exit 0
 log="$(git rev-parse --git-dir)/meet-your-code-lessons.log"
+{check}
 {command} lessons open "$(git rev-parse --show-toplevel)" "$from" "$to" >"$log" 2>&1 </dev/null &
 exit 0
 """,
@@ -67,6 +69,7 @@ case "$(git reflog -1 --format=%gs HEAD 2>/dev/null)" in
        GIT_AUTHOR_DATE="@0 +0000" GIT_COMMITTER_DATE="@0 +0000" \\
        git commit-tree --no-gpg-sign "$(git hash-object -t tree -w /dev/null)" -m "Nothing yet") || exit 0 ;;
 esac
+{check}
 {command} lessons open "$(git rev-parse --show-toplevel)" "$from" "$to" >"$git_dir/meet-your-code-lessons.log" 2>&1 </dev/null &
 exit 0
 """,
@@ -101,13 +104,49 @@ def hook_path(cwd=".", name="post-merge"):
 
 
 def command():
-    """How the hook calls Meet Your Code: the installed command, else `uv run` from this source checkout."""
+    """How the hook calls Meet Your Code. A copy uvx runs lives in uv's cache, which `uv cache prune` or `uv cache
+    clean` deletes, so the hook runs it through uvx from the same source, which fetches it again when it is gone;
+    otherwise the installed command, else `uv run` from this source checkout."""
+    uv = os.environ.get("UV") or shutil.which("uv") or str(Path.home() / ".local/bin/uv")  # uv sets UV for what it runs
+    source = _uv_cache_source(uv)
+    if source:
+        return [uv, "tool", "run", "--from", source, "meet-your-code"]  # `uv tool run` is uvx
     installed = shutil.which("meet-your-code")
     if installed:
         return [str(Path(installed).absolute())]  # not resolved: a uv tool link survives upgrades
-    source = Path(__file__).resolve().parents[2]
-    uv = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
-    return [uv, "run", "--project", str(source), "meet-your-code"]
+    return [uv, "run", "--project", str(Path(__file__).resolve().parents[2]), "meet-your-code"]
+
+
+def _uv_cache_source(uv):
+    """What uvx was given to run this copy, when this copy runs from uv's cache; None otherwise. The source is the
+    install's PEP 610 record (direct_url.json), else this version from the package index."""
+    try:
+        cache = subprocess.run([uv, "cache", "dir"], capture_output=True, text=True, timeout=20, check=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):  # governance: allow-silent SF002: no uv to ask means no uv cache to run from
+        return None
+    if not cache or not Path(sys.prefix).resolve().is_relative_to(Path(cache).resolve()):
+        return None
+    dist = importlib.metadata.distribution("meet-your-code")
+    try:
+        found = json.loads(dist.read_text("direct_url.json") or "null") or {}
+    except ValueError:
+        found = {}
+    url = found.get("url")
+    if not url:
+        return f"meet-your-code=={dist.version}"
+    if "vcs_info" in found:
+        vcs = found["vcs_info"]
+        revision = vcs.get("requested_revision")
+        return f"{vcs['vcs']}+{url}" + (f"@{revision}" if revision else "")
+    if "dir_info" in found:
+        return url2pathname(urlparse(url).path)
+    return url
+
+
+def _check(program):
+    """The hook line that says plainly, instead of doing nothing, when the program it runs (shell-quoted) is gone."""
+    gone = f"meet-your-code: no lesson, {program} is gone. Run `meet-your-code lessons on` here again to mend the hook."
+    return f"[ -x {program} ] || {{ echo {shlex.quote(gone)} >&2; exit 0; }}"
 
 
 def _ours(path):
@@ -149,7 +188,8 @@ def install(cwd, values):
     trigger = values["trigger"]
     path = hook_path(cwd, TRIGGERS[trigger])
     git_dir = _common_dir(cwd)
-    line = " ".join(shlex.quote(part) for part in command())
+    run = command()
+    line = " ".join(shlex.quote(part) for part in run)
     if path.is_symlink() or path.exists() and MARKER not in path.read_text(errors="replace"):
         start = "ORIG_HEAD" if trigger == "merge" else "HEAD^"
         raise Refused(
@@ -159,7 +199,7 @@ def install(cwd, values):
         )
     insist.set_review(git_dir, values["review"])  # before any hook is written: if it fails, nothing has changed
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(HOOKS[trigger].format(marker=MARKER, command=line))
+    path.write_text(HOOKS[trigger].format(marker=MARKER, check=_check(shlex.quote(run[0])), command=line))
     path.chmod(0o755)
     problem = _hook_problem(cwd, path)
     if problem:  # the trigger in force stays until the new one works
@@ -176,10 +216,15 @@ def install(cwd, values):
         insist.end_reminder(_git(cwd, "rev-parse", "--absolute-git-dir"))
     after = "each merge here (git pull included)" if trigger == "merge" else "each commit here"
     said = (f"lessons on, {describe(values)}. After {after}, a change worth teaching gets a lesson: "
-            f"{insist.INSISTENCE[values['insistence']].lower()}. Hook: {path}")
+            f"{_lower_first(insist.INSISTENCE[values['insistence']])}. Hook: {path}")
     if stopped:
         said += f"\nmeet-your-code: stopped the saved-edits watcher an older version started (process {stopped})."
     return said
+
+
+def _lower_first(words):
+    """`words` to follow a colon mid-sentence: only the first letter lowered, so "I" stays a capital."""
+    return words[:1].lower() + words[1:]
 
 
 def describe(values):

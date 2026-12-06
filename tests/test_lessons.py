@@ -131,6 +131,53 @@ class LessonsHookTest(unittest.TestCase):
             main([str(self.repo)])
         served.assert_called_once()
 
+    def test_the_insistence_keeps_its_capital_i(self):
+        with contextlib.chdir(self.repo), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(lessons.main(["on", "--insistence", "reminder"]), 0)
+        self.assertIn("a change worth teaching gets a lesson: keep a reminder until I look.", out.getvalue())
+
+    def test_a_hook_whose_program_is_gone_says_so(self):
+        gone = self.repo / "gone dir" / "meet-your-code"  # as a uv cache prune leaves an old uvx path
+        with mock.patch.object(lessons, "command", return_value=[str(gone)]):
+            self.assertEqual(quiet(lessons.turn_on, self.repo)[0], 0)
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "two")
+        git(self.repo, "update-ref", "ORIG_HEAD", "HEAD^")
+        ran = subprocess.run(["sh", str(self.hook)], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 0)
+        self.assertIn(f"meet-your-code: no lesson, '{gone}' is gone. Run `meet-your-code lessons on` here again", ran.stderr)
+
+
+class HookCommandTest(unittest.TestCase):
+    """command(): a copy uvx runs from uv's cache is run again through uvx from the same source (#9370)."""
+
+    def source(self, direct_url, cache=None):
+        cache = Path(sys.prefix).parent if cache is None else cache
+        dist = mock.Mock(version="1.2.3")
+        dist.read_text.return_value = direct_url
+        done = subprocess.CompletedProcess([], 0, stdout=f"{cache}\n")
+        with (
+            mock.patch.object(lessons.subprocess, "run", return_value=done),
+            mock.patch.object(lessons.importlib.metadata, "distribution", return_value=dist),
+            mock.patch.dict(os.environ, {"UV": "/bin/uv"}),
+        ):
+            return lessons.command()
+
+    def test_a_copy_in_the_uv_cache_runs_through_uvx_from_its_source(self):
+        zip_url = "https://github.com/eriksjaastad/meet-your-code/archive/refs/heads/main.zip"
+        self.assertEqual(self.source(json.dumps({"url": zip_url, "archive_info": {}})),
+                         ["/bin/uv", "tool", "run", "--from", zip_url, "meet-your-code"])
+        vcs = {"url": "https://example.com/r.git", "vcs_info": {"vcs": "git", "requested_revision": "v1", "commit_id": A}}
+        self.assertEqual(self.source(json.dumps(vcs))[4], "git+https://example.com/r.git@v1")
+        self.assertEqual(self.source(json.dumps({"url": "file:///src/my%20code", "dir_info": {}}))[4], "/src/my code")
+        self.assertEqual(self.source(None)[4], "meet-your-code==1.2.3")  # from the package index
+
+    def test_a_copy_outside_the_uv_cache_runs_as_before(self):
+        elsewhere = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        found = self.source(json.dumps({"url": "https://example.com/a.zip", "archive_info": {}}), cache=elsewhere)
+        self.assertNotIn("tool", found)
+        self.assertTrue(found[-1].endswith("meet-your-code"), found)
+
 
 class LessonUrlTest(unittest.TestCase):
     def test_the_url_carries_the_merge_range(self):

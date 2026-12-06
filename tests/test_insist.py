@@ -119,7 +119,7 @@ class PresetCliTest(RepoCase):
     def test_an_install_from_before_presets_reads_as_finished_features(self):
         quiet(lessons.install, self.repo, {**insist.PRESETS["finished-features"]})
         for name in ("insistence", "wording", "review"):
-            (self.git_dir / f"meet-your-code-lessons.{name}").unlink()  # governance: allow-delete DS001: a temp repository, as an install before #9356 left it
+            (self.git_dir / f"meet-your-code-lessons.{name}").unlink(missing_ok=True)  # governance: allow-delete DS001: a temp repository, as an install before #9356 left it
         self.assertEqual(lessons.settings(self.repo)["preset"], "finished-features")
 
     def test_off_forgets_the_settings_and_the_reminder(self):

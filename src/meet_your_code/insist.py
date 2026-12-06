@@ -59,34 +59,37 @@ def state_file(git_dir, name):
 
 
 def read(git_dir):
-    """The saved insistence, wording and review, each the default preset's when none (or an unknown one) is saved."""
+    """The saved insistence and wording, each the default preset's when none (or an unknown one) is saved, and the
+    review: "daily" while the scheduled daily review (#9351) is on, else "off". The schedule is the one record of
+    it, so `lessons review daily off` and the preset never disagree."""
+    from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
+
     found = {}
-    for name, allowed in SAVED.items():
+    for name in ("insistence", "wording"):
         path = state_file(git_dir, name)
         word = path.read_text().strip() if path.exists() else ""
-        found[name] = word if word in allowed else PRESETS[DEFAULT_PRESET][name]
+        found[name] = word if word in SAVED[name] else PRESETS[DEFAULT_PRESET][name]
+    found["review"] = "daily" if schedule.settings(git_dir)["daily"] else "off"
     return found
 
 
 def save(git_dir, values):
-    """Save the insistence and wording, then the review through set_review."""
+    """Save the insistence and wording (the review is set first, by set_review, since it can fail)."""
     for name in ("insistence", "wording"):
         _write(state_file(git_dir, name), values[name])
-    set_review(git_dir, values["review"])
 
 
 def set_review(git_dir, review):
-    """Keep the preset's review choice, and when it changes, hand it to the scheduled review (#9351): "daily" turns
-    the daily review on (at the time already set, else schedule.DAILY), "off" turns it off. Only a change is handed
-    on, so `lessons on` keeping the saved choice never undoes a review set with `lessons review`."""
-    if review != read(git_dir)["review"]:  # saved only once handed on, so a failed hand-over is tried again
-        from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
+    """Make the scheduled daily review (#9351) match a preset's choice: "daily" turns it on (at schedule.DAILY) when
+    it is off, "off" turns it off when it is on. A daily review already on keeps its time, and `lessons on` with no
+    flags reads "daily" back from the schedule, so it never undoes a review set with `lessons review`."""
+    from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
 
-        if review == "daily":
-            schedule.set_review(git_dir, "daily", time=schedule.settings(git_dir)["daily"] or schedule.DAILY)
-        else:
-            schedule.set_review(git_dir, "daily")
-    _write(state_file(git_dir, "review"), review)
+    on = bool(schedule.settings(git_dir)["daily"])
+    if review == "daily" and not on:
+        schedule.set_review(git_dir, "daily", time=schedule.DAILY)
+    elif review == "off" and on:
+        schedule.set_review(git_dir, "daily")
 
 
 def forget(git_dir, checkout_dir):

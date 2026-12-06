@@ -394,12 +394,40 @@ class PresetTest(ScheduleCase):
         self.assertEqual(insist.reminder(self.repo / ".git"), {"from": self.first, "to": second, "session": "weekly"})
         self.assertTrue(insist.dismiss(self.repo, self.repo / ".git", self.first, second, "seen", "behaviour"))
 
-    def test_keeping_the_saved_choice_never_undoes_a_review_set_by_hand(self):
+    def on(self, **asked):
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = lessons.turn_on(self.repo, **asked)
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+
+    def test_lessons_on_with_no_flags_never_undoes_a_review_set_by_hand(self):
+        self.on(preset="finished-features")
         schedule.set_review(self.repo, "daily", time="07:30", at=at(4, 6))
-        insist.set_review(self.repo / ".git", "off")  # `lessons on` with no flags keeps the saved "off"
+        self.assertEqual(lessons.settings(self.repo)["review"], "daily")
+        self.on()
         self.assertEqual(schedule.settings(self.repo)["daily"], "07:30")
         insist.set_review(self.repo / ".git", "daily")
         self.assertEqual(schedule.settings(self.repo)["daily"], "07:30", "the time set by hand stays")
+
+    def test_a_daily_review_turned_off_by_hand_reads_off_and_the_preset_turns_it_back_on(self):
+        self.on(preset="study-session")
+        self.assertEqual(schedule.settings(self.repo)["daily"], schedule.DAILY)
+        schedule.set_review(self.repo, "daily")  # `lessons review daily off`
+        found = lessons.settings(self.repo)
+        self.assertEqual((found["review"], found["preset"]), ("off", None), "status no longer claims the preset")
+        with contextlib.chdir(self.repo), contextlib.redirect_stdout(io.StringIO()) as out:
+            lessons.status()
+        self.assertIn("review off (a custom mix)", out.getvalue())
+        self.on(preset="study-session")
+        self.assertEqual(schedule.settings(self.repo)["daily"], schedule.DAILY)
+        self.assertEqual(lessons.settings(self.repo)["preset"], "study-session")
+
+    def test_a_failed_review_hand_over_changes_no_other_setting(self):
+        self.on(preset="finished-features")
+        with mock.patch.object(schedule, "_launchctl", return_value=(5, "Input/output error")):
+            with self.assertRaises(OSError):  # main() reports it
+                lessons.turn_on(self.repo, preset="study-session")
+        found = lessons.settings(self.repo)
+        self.assertEqual((found["insistence"], found["review"]), ("background", "off"), "not left quiet with no review")
 
     def test_later_on_a_reminder_is_held_while_snoozed_and_queued_for_the_review_otherwise(self):
         second = self.commit("two")
@@ -411,7 +439,7 @@ class PresetTest(ScheduleCase):
         self.assertEqual(schedule.settings(self.repo)["snooze"]["held"], [[second, third]])
 
     def test_a_review_opens_a_tab_even_where_lessons_are_quiet(self):
-        insist.save(self.repo / ".git", {"insistence": "quiet", "wording": "new", "review": "off"})
+        insist.save(self.repo / ".git", {"insistence": "quiet", "wording": "new"})
         second = self.commit("two")
         opened = []
         with (

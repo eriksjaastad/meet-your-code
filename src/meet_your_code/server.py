@@ -5,10 +5,11 @@ import http.server
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from meet_your_code import changes, insist, learning, lessons, schedule, taught, teach, teacher
+from meet_your_code import changes, insist, learning, lessons, overview, schedule, taught, teach, teacher
 from meet_your_code.connections import ConnectionFailed, Mock
 from meet_your_code.state import PlanError
 
@@ -23,7 +24,7 @@ MAX_POST_BYTES = 64_000
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, `/latest.json`, `/teacher`, `/lesson-log` and `/taught` on localhost."""
+    """Serve only the page's static files, `/events` SSE stream, `/overview.json`, `/teach.json`, `/changes.json`, `/learning.json`, `/taught.json`, `/latest.json`, `/teacher`, `/lesson-log`, `/taught` and `/redraw` on localhost."""
 
     def _write_json(self, status: int, body: dict | bytes, drawn: bool = False) -> None:
         """Write a JSON response with `status` and `Content-Type: application/json; charset=utf-8`; with `drawn`, an
@@ -83,7 +84,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(file.read_bytes())
 
     def do_POST(self):
-        """Handle POST `/teacher` (explanations and Teach-Back), POST `/lesson-log` (a merge question's answer or skip), POST `/latest.json` (a lesson tab closing), POST `/taught` (a lesson shown), POST `/settings` (how lessons reach you) and POST `/reminder` (a reminder opened or snoozed)."""
+        """Handle POST `/teacher` (explanations and Teach-Back), POST `/lesson-log` (a merge question's answer or skip), POST `/latest.json` (a lesson tab closing), POST `/taught` (a lesson shown), POST `/settings` (how lessons reach you), POST `/reminder` (a reminder opened or snoozed) and POST `/redraw` (a lesson's hook asking for the new commit's chart)."""
         path = self.requestline.split()[1].partition("?")[0]
         if path == "/latest.json":
             return self.latest()
@@ -95,6 +96,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.lesson_log()
         if path == "/taught":
             return self.taught()
+        if path == "/redraw":
+            return self.redraw()
         if path != "/teacher" or self.server.teach_packet is None:
             return self.send_error(404)
         data = self._read_json()
@@ -182,6 +185,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError as exc:
             return self._write_json(500, {"error": f"could not write the learning log: {exc}"})
         return self._write_json(200, result)
+
+    def redraw(self):
+        """POST `{"git_dir"}`: a lesson's hook asks the server a tab of this checkout is open on to draw the overview
+        again from the new commit (#9369), so that tab's chart has the change its lesson names; answers the commit now
+        drawn. 409 when this server shows another checkout. Another site's page cannot send it (the JSON type makes the
+        browser ask first, and an Origin must be ours); the worst a local program sending it does is redraw the same code."""
+        if self.server.lesson_dir is None:  # outside git there is no lesson to draw for
+            return self.send_error(404)
+        data = self._read_json()
+        if data is None:
+            return
+        asked = data.get("git_dir")
+        if not isinstance(asked, str) or Path(asked).resolve() != Path(self.server.lesson_dir).resolve():
+            return self._write_json(409, {"error": "this server shows another checkout"})
+        try:
+            self.server.redraw()
+        except (PlanError, OSError) as exc:
+            return self._write_json(500, {"error": f"could not draw the overview again: {exc}"})
+        return self._write_json(200, {"at": self.drawn_at()})
 
     def changes(self):
         """What the merge `?from=SHA&to=SHA` changed, from git in the project folder (#9326); 404 outside git,
@@ -296,7 +318,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (OSError, ValueError) as exc:
             return self._write_json(500, {"error": f"could not read {latest}: {exc}"})
         try:
-            polled.touch()
+            # Which server the tab asks, so the next lesson's hook redraws this one instead of opening another (#9369).
+            part = polled.with_name(f"{polled.name}.{os.getpid()}.{threading.get_ident()}.part")
+            part.write_text(f"{self.server.server_port}\n")
+            os.replace(part, polled)
             # How insistent the tab is about it, and what it says (#9356), read at each ask so a change applies at once.
             told = insist.read(self.server.settings_dir)
             shown = {**told, "words": insist.WORDINGS[told["wording"]],
@@ -446,3 +471,17 @@ class OverviewServer(Server):
         self.lesson_dir = git_dir or None
         # Where the repository's lesson settings are saved (#9356), shared by its worktrees.
         self.settings_dir = self.lesson_dir and lessons._common_dir(git["root"])
+        self._redrawing = threading.Lock()
+
+    def redraw(self):
+        """Draw the overview again from its folder as it is now (#9369), the way the command drew it at the start, and
+        put the new drawing in place of the old one once it is built; two asks at once draw one after the other."""
+        with self._redrawing:
+            git = changes.snapshot(self.git["root"])
+            if git is None:
+                raise PlanError(f"{self.git['root']} is no longer in a git repository")
+            payload = overview.build(git["root"])
+            packet = teach.from_overview(payload)
+            raw, packet_raw = (json.dumps(x, ensure_ascii=False).encode("utf-8") for x in (payload, packet))
+            self.overview, self.overview_json, self.teach_packet, self.teach_json = payload, raw, packet, packet_raw
+            self.git = git

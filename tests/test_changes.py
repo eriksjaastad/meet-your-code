@@ -265,6 +265,31 @@ class ChangesServerTest(MergeCase):
         said = json.loads(self.get(server, "/latest.json")[1])
         self.assertEqual((said["from"], said["to"], said["session"], said["review"]), (self.start, self.end, "weekly", "off"))
 
+    def post(self, server, path, body, kind="application/json"):
+        conn = http.client.HTTPConnection(*server.server_address, timeout=30)
+        self.addCleanup(conn.close)
+        conn.request("POST", path, body=json.dumps(body).encode(), headers={"Content-Type": kind})
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+
+    def test_latest_json_names_the_port_asked_and_redraw_draws_the_checkout_again(self):
+        # #9369: the next lesson's hook finds the open tab's server by the port it noted, and has it redraw.
+        server = self.serve(changes.snapshot(self.root))
+        self.get(server, "/latest.json")
+        polled = self.root / ".git" / "meet-your-code-lessons.polled"
+        self.assertEqual(polled.read_text(), f"{server.server_port}\n")
+        (self.root / "beta.py").unlink()  # governance: allow-delete DS001: a file in this test's own temporary repository
+        self.end = commit(self.root, "drop beta")
+        git_dir = git(self.root, "rev-parse", "--absolute-git-dir")
+        self.assertEqual(self.post(server, "/redraw", {"git_dir": git_dir}, kind="text/plain")[0], 403)
+        self.assertEqual(self.post(server, "/redraw", {"git_dir": "/elsewhere/.git"})[0], 409)
+        self.assertIn("beta", self.get(server, "/overview.json")[1].decode())
+        status, body = self.post(server, "/redraw", {"git_dir": git_dir})
+        self.assertEqual((status, json.loads(body)), (200, {"at": self.end}))
+        self.assertNotIn('"beta"', self.get(server, "/overview.json")[1].decode())
+        self.assertEqual(server.git["head"], self.end)
+        self.assertEqual(self.post(self.serve(None), "/redraw", {"git_dir": git_dir})[0], 404)
+
     def test_without_git_there_is_no_latest_json(self):
         self.assertEqual(self.get(self.serve(None), "/latest.json")[0], 404)
         self.assertEqual(self.get(self.serve({"error": "bad config"}), "/latest.json")[0], 404)

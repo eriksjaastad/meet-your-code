@@ -563,7 +563,7 @@ class CheckAndOpenTest(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
             self.assertEqual(lessons.check_and_open("/r", A, B), 0)
-        opened.assert_called_once_with("/r", A, B)
+        opened.assert_called_once_with("/r", A, B, verdict=None)
         self.assertIn("could not tell whether this change is worth teaching (git diff failed)", out.getvalue())
 
     def test_an_earlier_commit_judged_last_does_not_replace_the_newer_lesson(self):

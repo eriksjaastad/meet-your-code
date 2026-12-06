@@ -26,8 +26,10 @@ itself after every merge there (git pull included) worth teaching; `lessons on
 everything` sets which changes are worth it. `--preset as-it-happens|
 finished-features|study-session` sets everything in one choice, and
 `--insistence quiet|background|reminder` and `--wording new|question` how a
-lesson reaches you (also on the overview page). `lessons status` says which is
-on, and `lessons off` stops it.
+lesson reaches you (also on the overview page). `lessons review daily 18:00`
+(or `weekly fri 17:00`) opens one review of everything since the last at that
+time, and `lessons snooze 5h` holds lessons and opens them together then.
+`lessons status` says which is on, and `lessons off` stops it all.
 
 The plan is ELK JSON (eclipse.org/elk, "JSON format"): boxes inside boxes, and
 arrows between them. A box shows its first label; a second label, if any, is

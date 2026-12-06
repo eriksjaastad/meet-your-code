@@ -1,7 +1,7 @@
 // The overview page's modules as functions, then once in a real browser against `meet-your-code DIR`.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -48,6 +48,8 @@ import {
   DOT_ICON,
   markedTitle,
   watchLatest,
+  lessonKey,
+  REVIEW_TITLES,
   renderReminder,
   renderSettings,
   mountSettings,
@@ -1946,7 +1948,7 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
 test("a second change teaches only the new part, after a server restart", { timeout: 90_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "myc-taught-"));
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
   delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
@@ -2015,7 +2017,7 @@ test("a second change teaches only the new part, after a server restart", { time
 test("Teach me: from where I left off moves on, the whole app walks every part, one part opens its lesson", { timeout: 120_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "myc-teachme-"));
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
   delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
@@ -2178,12 +2180,23 @@ test("watchLatest catches up a tab opened on an older range, and tries a failed 
   assert.deepEqual(seen, ["b..c", "b..c"], "the first redraw failed, the second worked, the third ask is quiet");
 });
 
+test("a scheduled review on the range on show is news, and names itself with its quiet changes counted (#9351)", async () => {
+  assert.equal(lessonKey({ from: "a", to: "b", review: "daily" }), "a..b daily");
+  assert.deepEqual((await watched("a..b", [{ from: "a", to: "b", session: "daily", review: "off" }, { status: 404 }])).seen, ["a..b"]);
+  assert.deepEqual((await watched("a..b daily", [{ from: "a", to: "b", session: "daily", review: "off" }, { status: 404 }])).seen, []);
+  const html = renderChanges({ ...sampleChanges(), review: "weekly", quiet: [{ what: "3 small <text> edits" }, { what: 4 }] });
+  assert.ok(html.includes(`<h2 class="ov-section-head">${REVIEW_TITLES.weekly}</h2>`));
+  assert.ok(html.includes("Small changes, no lesson needed: 3 small &lt;text&gt; edits."), "escaped, the bad entry left out");
+  assert.ok(html.indexOf("ov-quiet") < html.indexOf("Parts of your program it changed"), "the overview before the lessons");
+  assert.ok(renderChanges(sampleChanges()).includes(CHANGES_TITLE), "a merge's lesson keeps its own title");
+});
+
 // #9347 in a real browser: a second lesson reaches the open tab by itself, `lessons open` does not open the browser
 // again, and while the tab is not looked at its title and favicon say so, until it is looked at.
 test("an open lesson tab shows the next lesson in place and marks it until viewed", { timeout: 120_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "myc-follow-"));
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
   delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
@@ -2242,12 +2255,23 @@ test("an open lesson tab shows the next lesson in place and marks it until viewe
     await visible(true);
     assert.equal(await page.title(), title);
     assert.equal(await page.locator('link[rel="icon"]').getAttribute("href"), "data:,");
+
+    // #9351: a scheduled review on the same range is news too; it names itself and counts the quiet changes.
+    writeFileSync(join(home, "quiet.jsonl"), JSON.stringify({ repo: realpathSync(dir), to: third, reasons: ["wording only: a.py"] }) + "\n");
+    const review = "import sys; from meet_your_code import lessons; sys.exit(lessons.open_lesson(*sys.argv[1:4], review='daily'))";
+    execFileSync("uv", ["run", "-q", "python", "-c", review, dir, second, third], { env, timeout: 90_000 });
+    await page.locator(".ov-changes h2", { hasText: "Your daily review" }).waitFor({ timeout: 30_000 });
+    assert.equal(await page.locator(".ov-quiet").innerText(), "Small changes, no lesson needed: 1 small text edit.");
+    assert.equal(new URL(page.url()).searchParams.get("review"), "daily");
     assert.deepEqual(errors, []);
 
     // Closing the tab tells the server, so the next lesson opens a tab again (in the background).
+    // Left just after an ask is answered, so no ask still on its way touches the file after the beacon clears it.
+    await page.waitForResponse((r) => r.url().endsWith("/latest.json"), { timeout: 10_000 });
     await page.goto("about:blank"); // leaving the page, as closing the tab does: both fire pagehide
     const polled = join(dir, ".git", "meet-your-code-lessons.polled");
-    for (let i = 0; i < 50 && statSync(polled).mtimeMs !== 0; i += 1) await new Promise((ok) => setTimeout(ok, 100));
+    for (let i = 0; i < 150 && statSync(polled).mtimeMs !== 0; i += 1) await new Promise((ok) => setTimeout(ok, 100));
+    assert.equal(statSync(polled).mtimeMs, 0, "the closing tab's beacon reached the server");
     writeFileSync(join(dir, "a.py"), source(4));
     const fourth = commit("feat: Return four");
     assert.match(open(third, fourth), /^http:\/\/127\.0\.0\.1:\d+\/\?from=/, "no tab is open now, so the browser is asked");
@@ -2373,7 +2397,7 @@ test("mountSettings shows nothing without settings, sends a choice, redraws with
 test("a preset chosen on the page changes how the next lesson reaches you", { timeout: 180_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "myc-insist-"));
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
   delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();

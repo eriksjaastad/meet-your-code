@@ -20,7 +20,9 @@ WORDINGS = {
     "question": "What's the code behind the change you just made?",
 }
 # Whether the day's quiet changes come back as a review (#9351 owns the schedule; see set_review).
-REVIEWS = ("off", "daily")
+# A preset sets only the daily review; a weekly one set with `lessons review weekly` shows too, never changed here.
+REVIEWS = ("off", "daily", "weekly", "daily+weekly")  # what read() shows
+ASKED_REVIEWS = ("off", "daily")  # what a preset, `lessons on` or the page may ask for
 PRESETS = {
     "as-it-happens": {
         "name": "As it happens",
@@ -59,26 +61,38 @@ def state_file(git_dir, name):
 
 
 def read(git_dir):
-    """The saved insistence, wording and review, each the default preset's when none (or an unknown one) is saved."""
+    """The saved insistence and wording, each the default preset's when none (or an unknown one) is saved, and the
+    review: "daily" while the scheduled daily review (#9351) is on, else "off". The schedule is the one record of
+    it, so `lessons review daily off` and the preset never disagree."""
+    from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
+
     found = {}
-    for name, allowed in SAVED.items():
+    for name in ("insistence", "wording"):
         path = state_file(git_dir, name)
         word = path.read_text().strip() if path.exists() else ""
-        found[name] = word if word in allowed else PRESETS[DEFAULT_PRESET][name]
+        found[name] = word if word in SAVED[name] else PRESETS[DEFAULT_PRESET][name]
+    scheduled = schedule.settings(git_dir)
+    found["review"] = "+".join(k for k in ("daily", "weekly") if scheduled[k]) or "off"
     return found
 
 
 def save(git_dir, values):
-    """Save the insistence and wording, then the review through set_review."""
+    """Save the insistence and wording (the review is set first, by set_review, since it can fail)."""
     for name in ("insistence", "wording"):
         _write(state_file(git_dir, name), values[name])
-    set_review(git_dir, values["review"])
 
 
 def set_review(git_dir, review):
-    """HOOK for #9351: when its end-of-day review setting merges, the Study session preset's "daily" is handed to it
-    here. Until then the choice is only kept, in meet-your-code-lessons.review, and `lessons status` shows it."""
-    _write(state_file(git_dir, "review"), review)
+    """Make the scheduled daily review (#9351) match a preset's choice: "daily" turns it on (at schedule.DAILY) when
+    it is off, "off" turns it off when it is on. A daily review already on keeps its time, and `lessons on` with no
+    flags reads "daily" back from the schedule, so it never undoes a review set with `lessons review`."""
+    from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
+
+    on, want = bool(schedule.settings(git_dir)["daily"]), "daily" in review
+    if want and not on:
+        schedule.set_review(git_dir, "daily", time=schedule.DAILY)
+    elif on and not want:
+        schedule.set_review(git_dir, "daily")
 
 
 def forget(git_dir, checkout_dir):
@@ -94,6 +108,9 @@ def resolve(asked, saved):
     preset = asked.get("preset")
     if preset is not None and preset not in PRESETS:
         raise ValueError(f"no preset called {preset!r}; there are {', '.join(PRESETS)}")
+    if asked.get("review") not in (None, *ASKED_REVIEWS):  # weekly is shown, never set here
+        raise ValueError(f"review {asked['review']!r} can be asked as {' or '.join(ASKED_REVIEWS)}; "
+                         "a weekly review is set with `meet-your-code lessons review weekly DAY HH:MM`")
     values = {}
     for name in FIELDS:
         value = asked.get(name)
@@ -108,24 +125,33 @@ def resolve(asked, saved):
 
 def preset_of(values):
     """The preset whose every field matches `values`, or None when they are a custom mix."""
-    return next((key for key, p in PRESETS.items() if all(p[name] == values.get(name) for name in FIELDS)), None)
+    def same(p, name):  # a preset says only whether the daily review is on, whatever weekly one is set too
+        if name == "review":
+            return ("daily" in p["review"]) == ("daily" in str(values.get("review")))
+        return p[name] == values.get(name)
+
+    return next((key for key, p in PRESETS.items() if all(same(p, name) for name in FIELDS)), None)
 
 
-def remind(git_dir, start, end):
-    """Keep a reminder for the lesson start..end until it is opened or snoozed; a newer lesson's replaces it."""
-    _write(state_file(git_dir, "reminder"), f"{start} {end}")
+def remind(git_dir, start, end, session=None):
+    """Keep a reminder for the lesson start..end (a scheduled session's, #9351, named by `session`) until it is
+    opened or snoozed; a newer lesson's replaces it."""
+    _write(state_file(git_dir, "reminder"), " ".join([start, end, *([session] if session else [])]))
 
 
 def reminder(git_dir):
-    """The lesson range a reminder waits on, as {"from", "to"}, or None when none waits (OSError for a broken file)."""
+    """The lesson range a reminder waits on, as {"from", "to"} and "session" for a scheduled one (#9351), or None
+    when none waits (OSError for a broken file)."""
     path = state_file(git_dir, "reminder")
     try:
-        start, end = path.read_text().split()
+        start, end, *session = path.read_text().split()
     except FileNotFoundError:  # governance: allow-silent SF002: no file means no reminder waits
         return None
     except ValueError:
         raise OSError(f"{path} does not hold one lesson range") from None
-    return {"from": start, "to": end}
+    if len(session) > 1:
+        raise OSError(f"{path} does not hold one lesson range")
+    return {"from": start, "to": end, **({"session": session[0]} if session else {})}
 
 
 def waiting(git_dir, settings_dir):
@@ -144,7 +170,8 @@ def dismiss(root, git_dir, start, end, action, threshold):
     stays, so a click on a page that had not caught up yet never clears it. Whether one was ended."""
     if action not in ("seen", "later"):
         raise ValueError(f"unknown action {action!r}")
-    if reminder(git_dir) != {"from": start, "to": end}:
+    waiting = reminder(git_dir)
+    if not waiting or (waiting["from"], waiting["to"]) != (start, end):
         return False
     if action == "later":  # queued before it ends, so a failed write keeps the reminder for another try
         snooze(root, start, end, threshold)
@@ -157,9 +184,12 @@ QUIETED = "waiting: lessons are quiet here, so no tab opened"
 
 
 def snooze(root, start, end, threshold):
-    """Put a snoozed lesson in quiet.jsonl, the queue the day's review reads, so it is not lost.
-    HOOK for #9351: when its "teach me in N hours" merges, hand the lesson to it here to come back at a set time."""
-    worth.note_quiet(root, start, end, {"weight": "", "reasons": [("", SNOOZED)]}, threshold)
+    """Later on a reminder: while `lessons snooze` runs (#9351) the lesson is held for the session at its end;
+    otherwise it goes in quiet.jsonl, the queue the next review reads, so it is not lost."""
+    from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
+
+    if not schedule.hold(root, start, end):
+        worth.note_quiet(root, start, end, {"weight": "", "reasons": [("", SNOOZED)]}, threshold)
 
 
 def _write(path, word):

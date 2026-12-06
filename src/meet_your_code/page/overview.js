@@ -1160,6 +1160,12 @@ function newParts(changes) {
 }
 
 export const CHANGES_TITLE = "What changed in this merge";
+// A scheduled session's title (#9351): a review covers everything since the last one, a snooze's end what it held.
+export const REVIEW_TITLES = {
+  daily: "Your daily review",
+  weekly: "Your weekly review",
+  snooze: "What you built while lessons waited",
+};
 
 // The known limit of the marks (changes.py): a few uncommitted setup edits are not checked.
 export const MARKS_NOTE = "Marked from the files git says changed; uncommitted setup edits can throw this off.";
@@ -1174,9 +1180,10 @@ const DRAWN_NOTE = {
  * its own lesson, then changed files in no part and deleted files. "" when the page was opened without a merge. */
 export function renderChanges(changes, data = {}, teach = undefined, merge = {}) {
   if (!changes) return "";
-  const head = `<h2 class="ov-section-head">${esc(CHANGES_TITLE)}</h2>`;
+  const title = REVIEW_TITLES[changes.review] || CHANGES_TITLE;
+  const head = `<h2 class="ov-section-head">${esc(title)}</h2>`;
   if (changes.error) {
-    return `<section class="ov-changes" aria-label="${esc(CHANGES_TITLE)}">${head}
+    return `<section class="ov-changes" aria-label="${esc(title)}">${head}
       <p class="ov-error" role="alert">Could not read what this merge changed: ${esc(changes.error)}</p></section>`;
   }
   const commits = strings(changes.commits);
@@ -1208,12 +1215,15 @@ export function renderChanges(changes, data = {}, teach = undefined, merge = {})
       ? `<h3 class="ov-changes-sub">${esc(title)}</h3><ul class="ov-changes-files">${items.map((f) => `<li class="mono">${esc(f)}</li>`).join("")}</ul>`
       : "";
   const more = total > commits.length ? `<li>+${esc(total - commits.length)} more</li>` : "";
-  return `<section class="ov-changes" aria-label="${esc(CHANGES_TITLE)}">
+  // The small changes no lesson opened for, as counts, after the commits: the overview before the lessons.
+  const quiet = list(changes.quiet).map((q) => q?.what).filter((w) => typeof w === "string");
+  return `<section class="ov-changes" aria-label="${esc(title)}">
     ${head}
     ${cards || taught ? `<p class="ov-card-meta">${esc(MARKS_NOTE)}</p>` : ""}
     ${changes.recorded?.error ? `<p class="ov-error" role="alert">Could not note what this lesson taught, so the next one may teach it again: ${esc(changes.recorded.error)}</p>` : ""}
     ${unplaced ? `<p class="ov-notice" role="alert">${esc(unplaced)}</p>` : ""}
     ${commits.length ? `<ul class="ov-changes-commits">${commits.map((c) => `<li>${esc(c)}</li>`).join("")}${more}</ul>` : ""}
+    ${quiet.length ? `<p class="ov-card-meta ov-quiet">Small changes, no lesson needed: ${quiet.map(esc).join(", ")}.</p>` : ""}
     ${cards ? `<h3 class="ov-changes-sub">Parts of your program it changed</h3><div class="ov-grid">${cards}</div>` : unplaced || taught ? "" : `<p class="ov-empty">It changed no charted part of your program.</p>`}
     ${taught ? `<h3 class="ov-changes-sub">Already taught, unchanged since</h3><div class="ov-grid">${taught}</div>` : ""}
     ${named(unplaced ? "Changed files" : "Changed files in no part", strings(changes.outside))}
@@ -1956,7 +1966,7 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
 export function noteTaught(root, changes, redraw, post = postTaught, doc = globalThis.document) {
   const note = async () => {
     if (root.isConnected === false) return;
-    const reply = await post({ from: changes.from, to: changes.to });
+    const reply = await post({ from: changes.from, to: changes.to, ...(changes.review ? { review: changes.review } : {}) });
     if (reply?.error) {
       changes.recorded = reply;
       redraw();
@@ -1994,7 +2004,12 @@ export async function loadChanges(search, fetchFn = fetch) {
   const from = query.get("from");
   const to = query.get("to");
   if (!from || !to) return undefined;
-  return getJson(`/changes.json?${new URLSearchParams({ from, to })}`, fetchFn);
+  return getJson(`/changes.json?${lessonSearch({ from, to, review: query.get("review") })}`, fetchFn);
+}
+
+// The query of a lesson's range, and of a scheduled session's kind when it is one (#9351).
+function lessonSearch({ from, to, review }) {
+  return new URLSearchParams({ from, to, ...(review ? { review } : {}) });
 }
 
 /** The "Am I learning?" view's facts from `/learning.json` (#9328), or {error} with the server's reason. */
@@ -2065,6 +2080,11 @@ export async function boot(root, search = globalThis.location?.search) {
 }
 
 export const POLL_MS = 3000;
+
+/** "FROM..TO", and " KIND" for a scheduled session (#9351): a review on the range a lesson showed is news too. */
+export function lessonKey({ from, to, review }) {
+  return `${from}..${to}${review ? ` ${review}` : ""}`;
+}
 // The favicon while a new lesson waits unseen: a red dot.
 export const DOT_ICON =
   "data:image/svg+xml," +
@@ -2091,7 +2111,7 @@ export function watchLatest(onNew, { shown = "", fetchFn = fetch, every = POLL_M
       if (response.status === 404) return;
       const said = response.ok ? await response.json() : null;
       if (said) onAnswer(said);
-      const key = said?.from && said?.to ? `${said.from}..${said.to}` : "";
+      const key = said?.from && said?.to ? lessonKey({ from: said.from, to: said.to, review: said.session }) : "";
       if (shown === null && said) shown = key;
       if (key && key !== shown && (await onNew(said))) shown = key;
     } catch {
@@ -2141,7 +2161,7 @@ function followLessons(root, shown) {
   let drawing = Promise.resolve();
   const show = (range) => {
     const run = drawing.then(async () => {
-      const search = `?${new URLSearchParams({ from: range.from, to: range.to })}`;
+      const search = `?${lessonSearch({ from: range.from, to: range.to, review: range.session })}`;
       history.replaceState(history.state, "", search);
       const drawn = await boot(root, search);
       root = drawn.root;
@@ -2261,8 +2281,8 @@ if (typeof document !== "undefined" && typeof fetch === "function") {
   const query = new URLSearchParams(location.search);
   // A lesson tab (opened on a range) and the plain overview both follow new lessons, so quiet lessons (#9356) mark
   // whichever is open; the plain overview starts from the newest lesson so far, without redrawing it.
-  const [from, to] = [query.get("from"), query.get("to")];
-  if (root) boot(root).then((drawn) => followLessons(drawn.root, !(from && to) ? null : drawn.ok ? `${from}..${to}` : ""));
+  const [from, to, review] = [query.get("from"), query.get("to"), query.get("review")];
+  if (root) boot(root).then((drawn) => followLessons(drawn.root, !(from && to) ? null : drawn.ok ? lessonKey({ from, to, review }) : ""));
   const settings = document.getElementById("lesson-settings");
   if (settings) mountSettings(settings);
 }

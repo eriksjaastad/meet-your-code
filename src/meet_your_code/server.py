@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from meet_your_code import changes, insist, learning, lessons, taught, teach, teacher
+from meet_your_code import changes, insist, learning, lessons, schedule, taught, teach, teacher
 from meet_your_code.connections import ConnectionFailed, Mock
 from meet_your_code.state import PlanError
 
@@ -192,15 +192,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if "error" in snap:
             return self._write_json(500, {"error": snap["error"]})
         query = parse_qs(self.requestline.split()[1].partition("?")[2])
-        start, end = (query.get(name, [""])[-1] for name in ("from", "to"))
+        start, end, review = (query.get(name, [""])[-1] for name in ("from", "to", "review"))
+        review = review if review in lessons.REVIEWS else None
         try:
             found = changes.changes(snap, self.server.overview, start, end)
             if found["drawn"] == "match":  # which of its parts were taught before and have not changed since (#9349)
-                taught.mark(snap, self.server.overview, found, start, end)
+                taught.mark(snap, self.server.overview, found, start, end, review)
         except PlanError as exc:
             return self._write_json(400, {"error": str(exc)})
         except OSError as exc:
             return self._write_json(500, {"error": f"could not read what was taught before: {exc}"})
+        if review:  # a scheduled session also counts the small changes no lesson opened for (#9351)
+            try:
+                found.update({"review": review, "quiet": schedule.quiet_counts(snap["root"], start, end)})
+            except OSError as exc:
+                return self._write_json(500, {"error": f"could not count the small changes: {exc}"})
         # The range the answer is logged under, and whether this merge's question was already answered or skipped.
         try:
             asked = learning.asked(Path(snap["root"]).resolve(), start, end)
@@ -223,7 +229,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "part" in data:
                 result = taught.note(snap, self.server.overview, data["part"], data.get("at"))
             else:
-                result = taught.record(snap, self.server.overview, data.get("from"), data.get("to"))
+                review = data.get("review")
+                if review is not None and review not in lessons.REVIEWS:
+                    return self._write_json(400, {"error": f"not a scheduled session: {review!r}"})
+                result = taught.record(snap, self.server.overview, data.get("from"), data.get("to"), review)
         except learning.Stale as exc:
             return self._write_json(409, {"error": str(exc)})
         except PlanError as exc:
@@ -278,9 +287,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.end_headers()
         latest = lessons.latest_file(self.server.lesson_dir)
         try:
-            start, end = latest.read_text().split()
+            start, end, *review = latest.read_text().split()  # then a scheduled session's kind, if one (#9351)
+            if review not in ([], *([kind] for kind in lessons.REVIEWS)):
+                raise ValueError(f"not a lesson's range: {' '.join([start, end, *review])!r}")
         except FileNotFoundError:  # no lesson opened for this checkout yet
             start = end = None
+            review = []
         except (OSError, ValueError) as exc:
             return self._write_json(500, {"error": f"could not read {latest}: {exc}"})
         try:
@@ -291,7 +303,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                      "reminder": insist.waiting(self.server.lesson_dir, self.server.settings_dir)}
         except OSError as exc:
             return self._write_json(500, {"error": f"could not note this tab or read its settings: {exc}"})
-        return self._write_json(200, {"from": start, "to": end, **shown})
+        # A scheduled session (#9351) is named apart from the saved "review" setting insist.read gives.
+        return self._write_json(200, {"from": start, "to": end, **shown, **({"session": review[0]} if review else {})})
 
     def settings(self):
         """GET: how lessons reach you here (#9356): lessons.settings. POST `{"preset"}`, `{"insistence"}` or

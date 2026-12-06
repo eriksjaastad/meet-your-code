@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from meet_your_code import insist, lessons
+from meet_your_code import insist, lessons, schedule
 from meet_your_code.server import OverviewServer
 
 A, B, C = "a" * 40, "b" * 40, "c" * 40
@@ -34,6 +34,10 @@ class RepoCase(unittest.TestCase):
             "GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1", "MEET_YOUR_CODE_HOME": str(self.home),
         }))
         self.config = config
+        # The Study session preset turns the daily review on (#9351): launchd stays out of the tests.
+        self.agents = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(schedule, "agents_dir", return_value=self.agents))
+        self.enterContext(mock.patch.object(schedule, "_launchctl", return_value=(0, "")))
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
         self.git_dir = self.repo / ".git"
 
@@ -115,7 +119,7 @@ class PresetCliTest(RepoCase):
     def test_an_install_from_before_presets_reads_as_finished_features(self):
         quiet(lessons.install, self.repo, {**insist.PRESETS["finished-features"]})
         for name in ("insistence", "wording", "review"):
-            (self.git_dir / f"meet-your-code-lessons.{name}").unlink()  # governance: allow-delete DS001: a temp repository, as an install before #9356 left it
+            (self.git_dir / f"meet-your-code-lessons.{name}").unlink(missing_ok=True)  # governance: allow-delete DS001: a temp repository, as an install before #9356 left it
         self.assertEqual(lessons.settings(self.repo)["preset"], "finished-features")
 
     def test_off_forgets_the_settings_and_the_reminder(self):

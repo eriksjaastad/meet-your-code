@@ -250,6 +250,21 @@ class ChangesServerTest(MergeCase):
         self.assertEqual(status, 500)
         self.assertIn("could not read", json.loads(body)["error"])
 
+    def test_a_scheduled_session_carries_its_kind_and_the_quiet_changes_in_its_range(self):
+        # #9351: a review names itself, and counts the small changes no lesson opened for.
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {"MEET_YOUR_CODE_HOME": str(home)}))
+        line = {"repo": str(self.root.resolve()), "to": self.end, "reasons": ["wording only: alpha.py"]}
+        (home / "quiet.jsonl").write_text(json.dumps(line) + "\n")
+        server = self.serve(self.snap)
+        found = json.loads(self.get(server, f"/changes.json?from={self.start}&to={self.end}&review=daily")[1])
+        self.assertEqual((found["review"], found["quiet"]), ("daily", [{"what": "1 small text edit", "count": 1}]))
+        plain = json.loads(self.get(server, f"/changes.json?from={self.start}&to={self.end}&review=<b>")[1])
+        self.assertNotIn("quiet", plain)
+        (self.root / ".git" / "meet-your-code-lessons.latest").write_text(f"{self.start} {self.end} weekly\n")
+        said = json.loads(self.get(server, "/latest.json")[1])
+        self.assertEqual((said["from"], said["to"], said["session"], said["review"]), (self.start, self.end, "weekly", "off"))
+
     def test_without_git_there_is_no_latest_json(self):
         self.assertEqual(self.get(self.serve(None), "/latest.json")[0], 404)
         self.assertEqual(self.get(self.serve({"error": "bad config"}), "/latest.json")[0], 404)

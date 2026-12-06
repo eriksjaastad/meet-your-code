@@ -5,6 +5,7 @@ as insistently as insist.py says (#9356)."""
 import argparse
 import contextlib
 import fcntl
+import http.client
 import importlib.metadata
 import json
 import os
@@ -18,8 +19,9 @@ import sys
 import time
 import webbrowser
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlparse
-from urllib.request import url2pathname, urlopen
+from urllib.request import Request, url2pathname, urlopen
 
 from meet_your_code import insist, schedule, worth
 from meet_your_code.insist import state_file as _state
@@ -618,6 +620,34 @@ def _watched(git_dir):
     return time.time() - asked < WATCHED
 
 
+def _watching(git_dir):
+    """The port of the server an open tab of this checkout asked in the last WATCHED seconds (its /latest.json writes
+    it, #9369), or None: no tab open, or one served by a version that does not say."""
+    polled = polled_file(git_dir)
+    try:
+        if time.time() - polled.stat().st_mtime >= WATCHED:
+            return None
+        return int(polled.read_text().split()[0])
+    except (OSError, ValueError, IndexError):  # governance: allow-silent SF002: no port named means no tab to reuse; a lesson server is started as before
+        return None
+
+
+def _redraw(port, git_dir, wait=60):
+    """Ask the server on `port` to draw this checkout again from its new commit (#9369); whether it did. The tab open
+    on it then shows the lesson with the change in its chart, so no second server or tab is needed."""
+    asked = Request(f"http://127.0.0.1:{port}/redraw", data=json.dumps({"git_dir": git_dir}).encode(),
+                    headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(asked, timeout=wait) as answer:
+            return answer.status == 200
+    except (OSError, http.client.HTTPException) as exc:  # governance: allow-silent SF002: said in the log; gone, another program or an older version means a lesson server starts as before
+        if isinstance(exc, HTTPError):
+            exc.close()
+        print(f"meet-your-code: the open tab's server on port {port} could not draw the change ({exc}); "
+              "starting a lesson server", flush=True)
+        return False
+
+
 def _port_in(git_dir):
     """The port the server record for this checkout names, or None without a readable one."""
     try:
@@ -652,14 +682,17 @@ def open_lesson(root, start, end, opener=_open_browser, verdict=None, review=Non
         settings_dir = _common_dir(root)
         insistence = insist.read(settings_dir)["insistence"]
         before = _port_in(git_dir)
-        port = _server_port(root)
+        # A tab already open on this checkout (a lesson's, or the one `meet-your-code <repo>` serves) has its own
+        # server draw the new commit (#9369); only without one is a lesson server (re)started.
+        watching = _watching(git_dir)
+        port = watching if watching is not None and _redraw(watching, git_dir) else _server_port(root)
         url = lesson_url(port, start, end, review)
         if insistence == "reminder":  # before the range, so a tab that picks the range up finds its reminder too
             insist.remind(git_dir, start, end, review)
         _record_latest(git_dir, start, end, review)
-        # Asked after the restart, so a tab closed meanwhile counts as closed; an open tab still asks the old
+        # Asked after the redraw or restart, so a tab closed meanwhile counts as closed; an open tab still asks the old
         # port, so a server that had to move to another one needs a new tab.
-        if port == before and _watched(git_dir):
+        if port in (before, watching) and _watched(git_dir):
             print(f"meet-your-code: the open lesson tab shows {url} by itself", flush=True)
         elif insistence == "quiet" and review is None:
             verdict = verdict or {"weight": "", "reasons": []}

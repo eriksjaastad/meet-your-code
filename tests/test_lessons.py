@@ -1,8 +1,10 @@
 import contextlib
 import fcntl
+import http.client
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,8 +15,9 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
-from meet_your_code import lessons
+from meet_your_code import changes, lessons, overview
 from meet_your_code.cli import main
+from meet_your_code.server import OverviewServer
 
 A, B = "a" * 40, "b" * 40
 
@@ -643,6 +646,103 @@ class CommitTriggerTest(unittest.TestCase):
         self.assertEqual(self.cli("on")[0], 0)
         (self.git_dir / "meet-your-code-lessons.trigger").unlink()  # governance: allow-delete DS001: a temp repository, as a hook written before #9348 left it
         self.assertIn("trigger merge", self.cli("status")[1])
+
+
+class OpenTabTest(unittest.TestCase):
+    """#9369: `meet-your-code <repo> --port P` is open in a tab when a commit's lesson comes. That tab's server draws
+    the new commit and the tab shows the lesson itself: no second server, no new tab, and never a stale chart."""
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {**GIT_ENV, "MEET_YOUR_CODE_HOME": str(self.home)}))
+        self.repo = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        git(self.repo, "init", "-q")
+        (self.repo / "pyproject.toml").write_text('[project]\nname = "demo"\n[project.scripts]\nalpha = "alpha:main"\n')
+        (self.repo / "alpha.py").write_text("def main():\n    return 1\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, *COMMIT, "-m", "one")
+        # What `meet-your-code <repo> --port P` serves (cli._serve_overview), started before the commit.
+        try:
+            self.server = OverviewServer(0, overview.build(self.repo), git=changes.snapshot(self.repo))
+        except PermissionError:
+            self.skipTest("sandbox blocks loopback sockets")
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def get(self, path):
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=30)
+        self.addCleanup(conn.close)
+        conn.request("GET", path)
+        return json.loads(conn.getresponse().read())
+
+    def commit_beta(self):
+        start = head(self.repo)
+        (self.repo / "pyproject.toml").write_text(
+            '[project]\nname = "demo"\n[project.scripts]\nalpha = "alpha:main"\nbeta = "beta:main"\n'
+        )
+        (self.repo / "beta.py").write_text("def main():\n    return 2\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, *COMMIT, "-m", "two")
+        return start, head(self.repo)
+
+    def names(self):
+        return {part["name"] for part in self.get("/overview.json")["components"]["components"]}
+
+    def test_the_open_tabs_server_draws_the_commit_and_the_tab_shows_it_without_a_new_tab(self):
+        self.get("/latest.json")  # the open tab asking for news
+        self.assertNotIn("beta", self.names())
+        start, end = self.commit_beta()
+        opened = []
+        with (
+            mock.patch.object(lessons, "_server_port", side_effect=AssertionError("started a second server")),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(lessons.open_lesson(self.repo, start, end, opener=opened.append), 0)
+        self.assertEqual(opened, [], "the browser was asked for a new tab")
+        self.assertIn(f"the open lesson tab shows http://127.0.0.1:{self.server.server_port}/", out.getvalue())
+        self.assertEqual(self.get("/latest.json")["to"], end)
+        self.assertIn("beta", self.names(), "the open tab's chart lacks the commit its lesson names")
+
+    def test_a_server_that_cannot_redraw_is_left_and_a_lessons_server_shows_the_commit(self):
+        self.get("/latest.json")
+        start, end = self.commit_beta()
+        self.server.lesson_dir = None  # as an older version answers /redraw: 404
+        opened = []
+        with (
+            mock.patch.object(lessons, "_server_port", return_value=9000) as started,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(lessons.open_lesson(self.repo, start, end, opener=opened.append), 0)
+        started.assert_called_once()
+        self.assertEqual(opened, [f"http://127.0.0.1:9000/?from={start}&to={end}"])
+        self.assertIn(f"port {self.server.server_port} could not draw the change", out.getvalue())
+
+    def test_a_program_that_is_not_http_on_the_noted_port_is_left_and_a_lessons_server_starts(self):
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+
+        def answer_not_http():
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"SSH-2.0-other\r\n")  # not a status line: http.client raises BadStatusLine
+
+        threading.Thread(target=answer_not_http, daemon=True).start()
+        polled = self.repo / ".git" / "meet-your-code-lessons.polled"
+        polled.write_text(f"{listener.getsockname()[1]}\n")  # a tab that asked a port another program now holds
+        start, end = self.commit_beta()
+        opened = []
+        with (
+            mock.patch.object(lessons, "_server_port", return_value=9000) as started,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(lessons.open_lesson(self.repo, start, end, opener=opened.append), 0)
+        started.assert_called_once()
+        self.assertEqual(opened, [f"http://127.0.0.1:9000/?from={start}&to={end}"])
+        self.assertIn("could not draw the change", out.getvalue())
 
 
 class CheckAndOpenTest(unittest.TestCase):

@@ -444,6 +444,15 @@ class PresetTest(ScheduleCase):
         self.on()  # keeps what is set
         self.assertEqual((schedule.settings(self.repo)["daily"], schedule.settings(self.repo)["weekly"]), (None, "fri 17:00"))
 
+    def test_a_weekly_review_cannot_be_asked_for_through_the_settings(self):
+        self.on(preset="study-session")
+        before = (lessons.settings(self.repo), schedule.settings(self.repo))
+        for review in ("weekly", "daily+weekly"):
+            with self.subTest(review=review), self.assertRaises(lessons.Refused) as refused:
+                lessons.choose(self.repo, {"review": review})  # what the page's POST /settings and `lessons on` call
+            self.assertIn("lessons review weekly", str(refused.exception))
+        self.assertEqual((lessons.settings(self.repo), schedule.settings(self.repo)), before)
+
     def test_a_failed_review_hand_over_changes_no_other_setting(self):
         self.on(preset="finished-features")
         with mock.patch.object(schedule, "_launchctl", return_value=(5, "Input/output error")):

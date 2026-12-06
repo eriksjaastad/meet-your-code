@@ -21,7 +21,8 @@ WORDINGS = {
 }
 # Whether the day's quiet changes come back as a review (#9351 owns the schedule; see set_review).
 # A preset sets only the daily review; a weekly one set with `lessons review weekly` shows too, never changed here.
-REVIEWS = ("off", "daily", "weekly", "daily+weekly")
+REVIEWS = ("off", "daily", "weekly", "daily+weekly")  # what read() shows
+ASKED_REVIEWS = ("off", "daily")  # what a preset, `lessons on` or the page may ask for
 PRESETS = {
     "as-it-happens": {
         "name": "As it happens",
@@ -107,6 +108,9 @@ def resolve(asked, saved):
     preset = asked.get("preset")
     if preset is not None and preset not in PRESETS:
         raise ValueError(f"no preset called {preset!r}; there are {', '.join(PRESETS)}")
+    if asked.get("review") not in (None, *ASKED_REVIEWS):  # weekly is shown, never set here
+        raise ValueError(f"review {asked['review']!r} can be asked as {' or '.join(ASKED_REVIEWS)}; "
+                         "a weekly review is set with `meet-your-code lessons review weekly DAY HH:MM`")
     values = {}
     for name in FIELDS:
         value = asked.get(name)

@@ -5,6 +5,7 @@ as insistently as insist.py says (#9356)."""
 import argparse
 import contextlib
 import fcntl
+import http.client
 import json
 import os
 import re
@@ -568,7 +569,7 @@ def _redraw(port, git_dir, wait=60):
     try:
         with urlopen(asked, timeout=wait) as answer:
             return answer.status == 200
-    except OSError as exc:  # governance: allow-silent SF002: said in the log; gone, another program or an older version means a lesson server starts as before
+    except (OSError, http.client.HTTPException) as exc:  # governance: allow-silent SF002: said in the log; gone, another program or an older version means a lesson server starts as before
         if isinstance(exc, HTTPError):
             exc.close()
         print(f"meet-your-code: the open tab's server on port {port} could not draw the change ({exc}); "

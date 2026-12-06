@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import parse_qs
 
 from meet_your_code import changes, insist, learning, lessons, overview, schedule, taught, teach, teacher
@@ -21,6 +22,16 @@ FILES = (  # exactly what the page loads, as paths under the page folder
 OVERVIEW_FILES = ("overview.html", "overview.js", "annotated.js", "code.js", "shapes.js", "fonts.css")
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
 MAX_POST_BYTES = 64_000
+
+
+class Drawn(NamedTuple):
+    """What the server shows, replaced whole by a redraw (#9369), so no request mixes two drawings."""
+
+    overview: dict | None = None  # the parsed overview payload, which /changes.json maps a merge's files onto
+    overview_json: bytes | None = None
+    teach_packet: dict | None = None
+    teach_json: bytes | None = None
+    git: dict | None = None  # changes.snapshot as the payload was drawn, None outside git, or {"error": why}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -41,11 +52,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def drawn_at(self):
         """The commit the overview shows (taught.drawn_commit), or None outside git or when git could not say."""
-        snap = self.server.git
-        if snap is None or "error" in snap or self.server.overview is None:
+        snap = self.drawn.git
+        if snap is None or "error" in snap or self.drawn.overview is None:
             return None
         try:
-            return taught.drawn_commit(snap, self.server.overview)
+            return taught.drawn_commit(snap, self.drawn.overview)
         except PlanError:  # governance: allow-silent SF002: with no commit named, every note is refused and the page says so
             return None
 
@@ -54,13 +65,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # The request line as sent: self.path has leading slashes folded away.
         path = self.requestline.split()[1].partition("?")[0]
         if path == "/overview.json":
-            if self.server.overview_json is None:
+            if self.drawn.overview_json is None:
                 return self.send_error(404)
-            return self._write_json(200, self.server.overview_json, drawn=True)
+            return self._write_json(200, self.drawn.overview_json, drawn=True)
         if path == "/teach.json":
-            if self.server.teach_json is None:
+            if self.drawn.teach_json is None:
                 return self.send_error(404)
-            return self._write_json(200, self.server.teach_json, drawn=True)
+            return self._write_json(200, self.drawn.teach_json, drawn=True)
         if path == "/changes.json":
             return self.changes()
         if path == "/learning.json":
@@ -92,13 +103,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.settings()
         if path == "/reminder":
             return self.reminder()
-        if path == "/lesson-log" and self.server.teach_packet is not None:
+        if path == "/lesson-log" and self.drawn.teach_packet is not None:
             return self.lesson_log()
         if path == "/taught":
             return self.taught()
         if path == "/redraw":
             return self.redraw()
-        if path != "/teacher" or self.server.teach_packet is None:
+        if path != "/teacher" or self.drawn.teach_packet is None:
             return self.send_error(404)
         data = self._read_json()
         if data is None:
@@ -108,14 +119,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if action == "teach_back":
                 result = teacher.check_teach_back(
-                    self.server.teach_packet,
+                    self.drawn.teach_packet,
                     question_id,
                     data.get("student_text", ""),
                     connection=self.server.teacher_connection,
                 )
             elif action == "explain":
                 result = teacher.explain(
-                    self.server.teach_packet,
+                    self.drawn.teach_packet,
                     question_id,
                     style=data.get("style", "analogy"),
                     follow_up=data.get("follow_up"),
@@ -123,7 +134,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     avoid=data.get("avoid"),
                 )
             elif action == "pair":  # how two components work together (#9296): parsed, never a model
-                result = teach.pair_lesson(self.server.teach_packet, str(question_id))
+                result = teach.pair_lesson(self.drawn.teach_packet, str(question_id))
             else:
                 return self._write_json(400, {"error": f"unknown action {action!r}"})
         except (PlanError, ConnectionFailed) as exc:
@@ -164,7 +175,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """Log a merge question's answer or skip to the learning log on this computer (#9327). An answer is
         coached first by the same teach-back check as Practice your answer, offline whatever MEET_YOUR_CODE_MODEL
         says, so nothing leaves the computer; its counts are what is logged."""
-        snap = self.server.git
+        snap = self.drawn.git
         if snap is None or "error" in snap:  # merge lessons need the repository the overview was drawn from
             return self.send_error(404)
         data = self._read_json()
@@ -172,10 +183,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         def coach(question_id, answer):
-            return teacher.check_teach_back(self.server.teach_packet, question_id, answer, connection=Mock())
+            return teacher.check_teach_back(self.drawn.teach_packet, question_id, answer, connection=Mock())
 
         try:
-            result = learning.record(self.server.teach_packet, Path(snap["root"]).resolve(), snap.get("head"), data, coach)
+            result = learning.record(self.drawn.teach_packet, Path(snap["root"]).resolve(), snap.get("head"), data, coach)
         except learning.AlreadyAsked as exc:
             return self._write_json(409, {"error": str(exc), "asked": exc.asked})
         except learning.Stale as exc:
@@ -203,12 +214,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.redraw()
         except (PlanError, OSError) as exc:
             return self._write_json(500, {"error": f"could not draw the overview again: {exc}"})
+        self.drawn = self.server.drawn  # answer with the commit just drawn
         return self._write_json(200, {"at": self.drawn_at()})
 
     def changes(self):
         """What the merge `?from=SHA&to=SHA` changed, from git in the project folder (#9326); 404 outside git,
         500 with git's reason when git could not be read as the overview was drawn."""
-        snap = self.server.git
+        snap = self.drawn.git
         if snap is None:
             return self.send_error(404)
         if "error" in snap:
@@ -217,9 +229,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         start, end, review = (query.get(name, [""])[-1] for name in ("from", "to", "review"))
         review = review if review in lessons.REVIEWS else None
         try:
-            found = changes.changes(snap, self.server.overview, start, end)
+            found = changes.changes(snap, self.drawn.overview, start, end)
             if found["drawn"] == "match":  # which of its parts were taught before and have not changed since (#9349)
-                taught.mark(snap, self.server.overview, found, start, end, review)
+                taught.mark(snap, self.drawn.overview, found, start, end, review)
         except PlanError as exc:
             return self._write_json(400, {"error": str(exc)})
         except OSError as exc:
@@ -241,7 +253,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """Note the parts the lesson `{"from", "to"}` taught as new, once its page shows it (#9349), or the one part
         `{"part": id, "at": commit}` whose lesson was shown on a page drawn from `at` (#9352), in the record on this
         computer that tells the next lesson what is already taught. 409 when `at` is not this server's code."""
-        snap = self.server.git
+        snap = self.drawn.git
         if snap is None or "error" in snap:  # a lesson needs the repository the overview was drawn from
             return self.send_error(404)
         data = self._read_json()
@@ -249,12 +261,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         try:
             if "part" in data:
-                result = taught.note(snap, self.server.overview, data["part"], data.get("at"))
+                result = taught.note(snap, self.drawn.overview, data["part"], data.get("at"))
             else:
                 review = data.get("review")
                 if review is not None and review not in lessons.REVIEWS:
                     return self._write_json(400, {"error": f"not a scheduled session: {review!r}"})
-                result = taught.record(snap, self.server.overview, data.get("from"), data.get("to"), review)
+                result = taught.record(snap, self.drawn.overview, data.get("from"), data.get("to"), review)
         except learning.Stale as exc:
             return self._write_json(409, {"error": str(exc)})
         except PlanError as exc:
@@ -266,13 +278,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def progress(self):
         """Which parts are taught and unchanged since, against the code this overview shows (#9352): where
         "from where I left off" starts. 404 outside git, 500 with git's reason when git could not be read."""
-        snap = self.server.git
+        snap = self.drawn.git
         if snap is None:
             return self.send_error(404)
         if "error" in snap:
             return self._write_json(500, {"error": snap["error"]})
         try:
-            found = taught.progress(snap, self.server.overview)
+            found = taught.progress(snap, self.drawn.overview)
         except PlanError as exc:
             return self._write_json(500, {"error": str(exc)})
         except OSError as exc:
@@ -282,14 +294,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def learning(self):
         """The "Am I learning?" view's facts (#9328): this repository's lines in the learning log, by week, and
         its part lessons never asked about. Read from the log on this computer and the overview alone."""
-        if self.server.teach_packet is None:
+        if self.drawn.teach_packet is None:
             return self.send_error(404)
-        snap = self.server.git
+        snap = self.drawn.git
         if snap is not None and "error" in snap:  # git could not say which repository this is: not an empty history
             return self._write_json(500, {"error": f"could not read this folder's git repository: {snap['error']}"})
         root = None if snap is None else Path(snap["root"]).resolve()
         try:
-            found = learning.summary(root, self.server.teach_packet.get("lessons") or [])
+            found = learning.summary(root, self.drawn.teach_packet.get("lessons") or [])
         except OSError as exc:
             return self._write_json(500, {"error": f"could not read the learning log: {exc}"})
         return self._write_json(200, found)
@@ -337,7 +349,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         force with what was done (`said`); 400 with the reason when it was refused."""
         if self.server.lesson_dir is None:
             return self.send_error(404)
-        root = self.server.git["root"]
+        root = self.drawn.git["root"]
         said = None
         if self.command == "POST":
             data = self._read_json()
@@ -367,7 +379,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if data is None:
             return
         try:
-            ended = insist.dismiss(self.server.git["root"], self.server.lesson_dir, data.get("from"), data.get("to"),
+            ended = insist.dismiss(self.drawn.git["root"], self.server.lesson_dir, data.get("from"), data.get("to"),
                                    data.get("action"), lessons.saved_threshold(self.server.settings_dir))
         except ValueError as exc:
             return self._write_json(400, {"error": str(exc)})
@@ -391,6 +403,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """Refuse any request, of any kind, whose Host is not this server's own address."""
         if not super().parse_request():
             return False
+        # One drawing for the whole request, even if a redraw (#9369) replaces the server's meanwhile.
+        self.drawn = self.server.drawn
         if self.headers.get("Host") not in self.server.hosts:
             self.send_error(403)
             return False
@@ -415,11 +429,16 @@ class Server(http.server.ThreadingHTTPServer):
         self.files = {"/" if n == "index.html" else f"/{n}": PAGE / n for n in FILES}
         self._start(port)
         self.hub, self.keep_alive = hub, keep_alive
-        self.overview_json = None
-        self.teach_packet = None
-        self.teach_json = None
+        self.drawn = Drawn()
         self.teacher_connection = None
-        self.overview = self.git = self.lesson_dir = self.settings_dir = None
+        self.lesson_dir = self.settings_dir = None
+
+    # The drawing's parts, read-only: a redraw replaces `drawn` whole.
+    overview = property(lambda self: self.drawn.overview)
+    overview_json = property(lambda self: self.drawn.overview_json)
+    teach_packet = property(lambda self: self.drawn.teach_packet)
+    teach_json = property(lambda self: self.drawn.teach_json)
+    git = property(lambda self: self.drawn.git)
 
     def _start(self, port):
         """Verify all static page assets exist, refuse port 80, and bind the server to 127.0.0.1."""
@@ -449,23 +468,15 @@ class OverviewServer(Server):
         }
         self._start(port)
         self.hub, self.keep_alive = None, 15
-        self.overview_json = (
-            payload
-            if isinstance(payload, bytes)
-            else json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        )
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         if teach_packet is None and isinstance(payload, dict):
             teach_packet = teach.from_overview(payload)
-        self.teach_packet = teach_packet
-        self.teach_json = (
-            json.dumps(teach_packet, ensure_ascii=False).encode("utf-8")
-            if isinstance(teach_packet, dict)
-            else None
+        packet_raw = (
+            json.dumps(teach_packet, ensure_ascii=False).encode("utf-8") if isinstance(teach_packet, dict) else None
         )
+        parsed = payload if isinstance(payload, dict) else json.loads(raw)
+        self.drawn = Drawn(parsed, raw, teach_packet, packet_raw, git)
         self.teacher_connection = teacher_connection
-        # /changes.json maps a merge's files onto this payload, so it needs the parsed form and where it was drawn.
-        self.overview = payload if isinstance(payload, dict) else json.loads(self.overview_json)
-        self.git = git  # changes.snapshot as the payload was drawn, None outside git, or {"error": why}
         # Where `lessons open` records the newest range and /latest.json notes when a lesson tab last asked.
         git_dir = git and "error" not in git and lessons._git(git["root"], "rev-parse", "--absolute-git-dir")
         self.lesson_dir = git_dir or None
@@ -483,5 +494,4 @@ class OverviewServer(Server):
             payload = overview.build(git["root"])
             packet = teach.from_overview(payload)
             raw, packet_raw = (json.dumps(x, ensure_ascii=False).encode("utf-8") for x in (payload, packet))
-            self.overview, self.overview_json, self.teach_packet, self.teach_json = payload, raw, packet, packet_raw
-            self.git = git
+            self.drawn = Drawn(payload, raw, packet, packet_raw, git)  # one assignment: a request sees old or new, whole

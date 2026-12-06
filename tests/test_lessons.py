@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -625,6 +626,32 @@ class OpenTabTest(unittest.TestCase):
         started.assert_called_once()
         self.assertEqual(opened, [f"http://127.0.0.1:9000/?from={start}&to={end}"])
         self.assertIn(f"port {self.server.server_port} could not draw the change", out.getvalue())
+
+    def test_a_program_that_is_not_http_on_the_noted_port_is_left_and_a_lessons_server_starts(self):
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+
+        def answer_not_http():
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"SSH-2.0-other\r\n")  # not a status line: http.client raises BadStatusLine
+
+        threading.Thread(target=answer_not_http, daemon=True).start()
+        polled = self.repo / ".git" / "meet-your-code-lessons.polled"
+        polled.write_text(f"{listener.getsockname()[1]}\n")  # a tab that asked a port another program now holds
+        start, end = self.commit_beta()
+        opened = []
+        with (
+            mock.patch.object(lessons, "_server_port", return_value=9000) as started,
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            self.assertEqual(lessons.open_lesson(self.repo, start, end, opener=opened.append), 0)
+        started.assert_called_once()
+        self.assertEqual(opened, [f"http://127.0.0.1:9000/?from={start}&to={end}"])
+        self.assertIn("could not draw the change", out.getvalue())
 
 
 class CheckAndOpenTest(unittest.TestCase):

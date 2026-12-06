@@ -289,6 +289,13 @@ class ChangesServerTest(MergeCase):
         self.assertNotIn('"beta"', self.get(server, "/overview.json")[1].decode())
         self.assertEqual(server.git["head"], self.end)
         self.assertEqual(self.post(self.serve(None), "/redraw", {"git_dir": git_dir})[0], 404)
+        for header, value in (("Host", "evil.example"), ("Origin", "http://evil.example")):
+            with self.subTest(header=header):
+                conn = http.client.HTTPConnection(*server.server_address, timeout=30)
+                self.addCleanup(conn.close)
+                conn.request("POST", "/redraw", body=json.dumps({"git_dir": git_dir}).encode(),
+                             headers={"Content-Type": "application/json", header: value})
+                self.assertEqual(conn.getresponse().status, 403)
 
     def test_without_git_there_is_no_latest_json(self):
         self.assertEqual(self.get(self.serve(None), "/latest.json")[0], 404)

@@ -45,6 +45,8 @@ uvx --from https://github.com/eriksjaastad/meet-your-code/archive/refs/heads/mai
 
 Without `--open` it only prints the page's address.
 
+To get a lesson on what changed after each merge, run `meet-your-code lessons on` inside your project's folder (with uvx: `uvx --from https://github.com/eriksjaastad/meet-your-code/archive/refs/heads/main.zip meet-your-code lessons on`).
+
 ## Use it
 
 You need Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). You don't need Node: the page's

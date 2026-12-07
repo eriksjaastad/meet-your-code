@@ -1,7 +1,7 @@
 // The overview page's modules as functions, then once in a real browser against `meet-your-code DIR`.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -2361,9 +2361,13 @@ test("the settings panel shows the presets, marks the one in force, and says whe
   assert.ok(on.includes('data-action="set-insistence" data-value="background" aria-pressed="true"'));
   assert.ok(on.includes('data-action="set-wording" data-value="new" aria-pressed="true"'));
   assert.ok(on.includes("Keep a reminder until I look") && on.includes("What&#39;s the code behind"));
+  assert.ok(on.includes('data-action="set-off" data-value="off" aria-pressed="false"'));
   const off = renderSettings(sampleSettings({ on: false, preset: null }));
-  assert.ok(off.includes("Lessons are off in this folder. Picking one turns them on."));
-  assert.ok(!off.includes('aria-pressed="true"'), "nothing is in force while off");
+  assert.ok(off.includes("Lessons are off in this folder: no lesson opens and no review comes. To turn them back on, pick one of the others below."));
+  assert.equal(off.match(/aria-pressed="true"/g).length, 1, "only Off is in force while off");
+  assert.ok(off.includes('data-action="set-off" data-value="off" aria-pressed="true"'));
+  const study = renderSettings(sampleSettings({ preset: "study-session", insistence: "quiet", review: "daily", daily: "18:00" }));
+  assert.ok(study.includes("Now: Study session. No tab opens when you merge; your one review a day comes at 18:00."));
   assert.ok(renderSettings(sampleSettings({ preset: null, insistence: "reminder" })).includes("Now: your own mix."));
   assert.ok(renderSettings(sampleSettings(), { pending: true }).includes(" disabled"));
   assert.ok(renderSettings(sampleSettings(), { error: "post-commit <exists>" }).includes("post-commit &lt;exists&gt;"));
@@ -2389,6 +2393,31 @@ test("mountSettings shows nothing without settings, sends a choice, redraws with
   assert.deepEqual(sent[1], { wording: "question" });
   assert.ok(root.innerHTML.includes("refused: post-commit"));
   assert.ok(root.innerHTML.includes("Now: Study session."), "a refusal keeps what was in force");
+  replies.push(sampleSettings({ on: false, preset: null, said: "lessons off." }));
+  await click({ "data-action": "set-off", "data-value": "off" });
+  assert.deepEqual(sent[2], { off: true }, "Off asks the server to do what `lessons off` does");
+  assert.ok(root.innerHTML.includes("Lessons are off in this folder: no lesson opens"));
+  assert.equal(root.innerHTML.includes("refused: post-commit"), false, "a choice that worked clears the old refusal");
+
+  // Off done but for a post-merge hook someone else wrote: the panel shows lessons off and names the hook left.
+  const { root: left, click: clickLeft } = fakeRoot();
+  const refused = { ...sampleSettings({ on: false, preset: null }), error: ".git/hooks/post-merge was not written by Meet Your Code, so it was left alone." };
+  await mountSettings(left, async () => ({ status: 200, ok: true, json: async () => sampleSettings({ preset: "as-it-happens" }) }), async () => refused);
+  await clickLeft({ "data-action": "set-off", "data-value": "off" });
+  assert.ok(left.innerHTML.includes("Lessons are off in this folder: no lesson opens"));
+  assert.ok(left.innerHTML.includes("post-merge was not written by Meet Your Code, so it was left alone."));
+  assert.equal(left.innerHTML.includes("Now: As it happens."), false);
+  assert.ok(renderSettings(sampleSettings({ schedule_problem: "schedule <broken>" })).includes("schedule &lt;broken&gt;"));
+});
+
+test("How lessons reach you is linked beside Am I learning? and from its view, down to the panel; /try/ has neither", () => {
+  const data = samplePythonData();
+  const link = `href="#lesson-settings">${SETTINGS_TITLE}</a>`;
+  assert.equal(renderOverview(data).includes(link), false, "no log and no settings (/try/)");
+  const header = renderHeader(data, true);
+  assert.ok(header.indexOf('data-action="open-learning"') < header.indexOf(link), "beside Am I learning?, after it");
+  assert.ok(renderLearning(sampleLearning()).includes(link));
+  assert.ok(renderLearning({ error: "no log" }).includes(link), "there even when the log could not be read");
 });
 
 // #9356 in a real browser: a preset picked on the page changes what the next lesson does. Study session, picked on the
@@ -2427,7 +2456,7 @@ test("a preset chosen on the page changes how the next lesson reaches you", { ti
     await page.goto(new URL("/", url).href); // the plain overview, first use
     await page.locator('[data-tab="group:scripts"]').waitFor({ timeout: 15_000 });
     const settings = page.locator(".ov-settings");
-    await settings.getByText("Lessons are off in this folder.").waitFor({ timeout: 10_000 });
+    await settings.getByText("Lessons are off in this folder:").waitFor({ timeout: 10_000 });
     const title = await page.title();
     const visible = (shown) =>
       page.evaluate((shown) => {
@@ -2481,6 +2510,23 @@ test("a preset chosen on the page changes how the next lesson reaches you", { ti
     await page.locator(".ov-changes-commits li", { hasText: "feat: Step 5" }).waitFor({ timeout: 5_000 });
     assert.equal(await page.title(), title);
     assert.throws(() => statSync(join(dir, ".git", "meet-your-code-lessons.reminder")), "the reminder ended on the server too");
+
+    // #9398: Am I learning? and the link beside it both lead down to the panel, where Off does what `lessons off` does.
+    await page.locator('[data-action="open-learning"]').click();
+    await page.locator(".ov-learning .ov-settings-link").waitFor({ timeout: 10_000 });
+    await page.locator('[data-action="close-learning"]').click();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const link = page.locator("header .ov-settings-link");
+    const before = await page.locator('[data-action="open-learning"]').boundingBox();
+    await link.click();
+    await page.waitForFunction(() => document.getElementById("lesson-settings").getBoundingClientRect().top < innerHeight, null, { timeout: 5_000 });
+    assert.deepEqual(await page.locator('[data-action="open-learning"]').boundingBox().then((b) => b.x), before.x, "the header did not move");
+    assert.equal(readdirSync(join(home, "agents")).length, 1, "Study session left its daily review's agent");
+    await page.locator('[data-action="set-off"]').click();
+    await settings.getByText("Lessons are off in this folder: no lesson opens and no review comes.").waitFor({ timeout: 10_000 });
+    assert.equal(await page.locator('[data-action="set-off"]').getAttribute("aria-pressed"), "true");
+    assert.throws(() => statSync(join(dir, ".git", "hooks", "post-merge")), "the hook is gone");
+    assert.deepEqual(readdirSync(join(home, "agents")), [], "and the review's agent");
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();

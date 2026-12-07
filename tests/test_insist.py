@@ -30,12 +30,13 @@ class RepoCase(unittest.TestCase):
         config = Path(self.enterContext(tempfile.TemporaryDirectory())) / "gitconfig"
         config.write_text("")  # this machine's own git config (a global core.hooksPath, say) stays out
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))  # where quiet.jsonl goes
-        self.enterContext(mock.patch.dict(os.environ, {
-            "GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1", "MEET_YOUR_CODE_HOME": str(self.home),
-        }))
-        self.config = config
         # The Study session preset turns the daily review on (#9351): launchd stays out of the tests.
         self.agents = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": str(config), "GIT_CONFIG_NOSYSTEM": "1", "MEET_YOUR_CODE_HOME": str(self.home),
+            "MEET_YOUR_CODE_AGENTS": str(self.agents),
+        }))
+        self.config = config
         self.enterContext(mock.patch.object(schedule, "agents_dir", return_value=self.agents))
         self.enterContext(mock.patch.object(schedule, "_launchctl", return_value=(0, "")))
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
@@ -126,7 +127,8 @@ class PresetCliTest(RepoCase):
         self.on(preset="as-it-happens")
         insist.remind(self.git_dir, A, B)
         self.assertEqual(quiet(lessons.turn_off, self.repo)[0], 0)
-        self.assertEqual(sorted(p.name for p in self.git_dir.glob("meet-your-code-lessons.*")), [])
+        left = sorted(p.name for p in self.git_dir.glob("meet-your-code-lessons.*"))
+        self.assertEqual(left, ["meet-your-code-lessons.schedule.lock"], "only the schedule's lock")
         found = lessons.settings(self.repo)
         self.assertEqual((found["on"], found["preset"], found["reminder"]), (False, None, None))
 
@@ -273,6 +275,42 @@ class SettingsServerTest(RepoCase):
         self.assertTrue((self.git_dir / "hooks" / "post-merge").exists())
         status, found = self.ask("POST", "/settings", {"insistence": "reminder", "wording": "question"})
         self.assertEqual((status, found["preset"], found["insistence"], found["trigger"]), (200, None, "reminder", "merge"))
+
+    def test_off_on_the_page_does_what_lessons_off_does_and_a_preset_turns_lessons_back_on(self):
+        status, found = self.ask("POST", "/settings", {"preset": "study-session"})
+        self.assertEqual((status, found["daily"]), (200, schedule.DAILY))
+        self.assertIn(f"one review a day, at {schedule.DAILY}", found["choices"]["presets"]["study-session"]["about"])
+        self.assertEqual(len(list(self.agents.glob("*.plist"))), 1)
+        status, found = self.ask("POST", "/settings", {"off": True})
+        self.assertEqual((status, found["on"], found["preset"], found["review"], found["daily"]), (200, False, None, "off", None))
+        self.assertIn("scheduled review and snooze removed.", found["said"])
+        self.assertIn("lessons off. Removed", found["said"])
+        self.assertFalse((self.git_dir / "hooks" / "post-merge").exists())
+        left = sorted(p.name for p in self.git_dir.glob("meet-your-code-lessons.*"))
+        self.assertEqual(left, ["meet-your-code-lessons.schedule.lock"], "only the schedule's lock, as `lessons off` leaves it")
+        self.assertEqual(list(self.agents.glob("*.plist")), [], "the review's launchd agent is gone")
+        self.assertEqual(self.ask("POST", "/settings", {"off": "yes"})[0], 400, "only true turns lessons off")
+        self.assertTrue(self.ask("POST", "/settings", {"preset": "finished-features"})[1]["on"])
+
+    def test_off_on_the_page_says_a_hook_it_left_with_the_settings_now_off(self):
+        self.ask("POST", "/settings", {"preset": "as-it-happens"})  # the commit trigger: our hook is post-commit
+        (self.git_dir / "hooks" / "post-merge").write_text("#!/bin/sh\necho theirs\n")
+        status, found = self.ask("POST", "/settings", {"off": True})
+        self.assertEqual((status, found["on"], found["preset"]), (400, False, None))
+        self.assertIn("post-merge was not written by Meet Your Code, so it was left alone", found["error"])
+        self.assertIn("choices", found, "the page can draw the panel as it now is")
+        self.assertFalse((self.git_dir / "hooks" / "post-commit").exists())
+
+    def test_study_session_names_the_daily_time_already_set_and_an_unreadable_schedule_still_allows_off(self):
+        schedule.set_review(self.repo, "daily", time="09:00")
+        found = self.ask("GET", "/settings.json")[1]
+        self.assertIn("one review a day, at 09:00", found["choices"]["presets"]["study-session"]["about"])
+        (self.git_dir / "meet-your-code-lessons.schedule").write_text("{broken")
+        status, found = self.ask("GET", "/settings.json")
+        self.assertEqual((status, found["daily"]), (200, None))
+        self.assertIn("lessons off` clears it", found["schedule_problem"])
+        status, found = self.ask("POST", "/settings", {"off": True})
+        self.assertEqual((status, found["schedule_problem"]), (200, None))
 
     def test_a_bad_choice_or_another_site_changes_nothing(self):
         self.assertEqual(self.ask("POST", "/settings", {"preset": "loud"})[0], 400)

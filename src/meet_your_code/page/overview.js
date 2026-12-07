@@ -122,7 +122,8 @@ function notice(title, items, role = "status") {
 }
 
 /** Render the project overview header with counts and compact notices for any unread, skipped, or unproven items;
- * with `learnable`, a link to the "Am I learning?" view (#9328). */
+ * with `learnable`, a link to the "Am I learning?" view (#9328) and beside it one down to how lessons reach you
+ * (#9398), which the page shows only once that panel is drawn. */
 export function renderHeader(data, learnable = false) {
   const found = sections(data);
   const boxes = data?.boxes && typeof data.boxes === "object" ? data.boxes : {};
@@ -154,7 +155,7 @@ export function renderHeader(data, learnable = false) {
       <div class="ov-title-row">
         <h1 class="ov-title">${esc(data?.project || "Project")}</h1>
         <span class="ov-lang-tag">${esc(found.map((s) => s.label).join(" + ") || "No components")}</span>
-        ${learnable ? `<button type="button" class="ov-back-btn ov-learning-link" data-action="open-learning">${esc(LEARNING_TITLE)}</button>` : ""}
+        ${learnable ? `<button type="button" class="ov-back-btn ov-learning-link" data-action="open-learning">${esc(LEARNING_TITLE)}</button>${settingsLink("ov-back-btn")}` : ""}
       </div>
       <p class="ov-summary">${esc(summary.join(" · "))}</p>
       ${notices ? `<div class="ov-notices-row">${notices}</div>` : ""}
@@ -1482,6 +1483,8 @@ export function renderTour(teaching, teach) {
 }
 
 export const LEARNING_TITLE = "Am I learning?";
+// #9398: a plain jump down to the panel at the foot of the page, so the page never scrolls or focuses on its own.
+const settingsLink = (cls) => `<a class="${cls} ov-settings-link" href="#lesson-settings">${esc(SETTINGS_TITLE)}</a>`;
 export const NO_LESSONS = "No lessons yet: they start after your next merge.";
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 // Validated with the dataviz palette checker (CVD and normal-vision separation); the table carries every number.
@@ -1536,7 +1539,8 @@ const perAnswer = (n, coached) => (coached ? Math.round((n / coached) * 10) / 10
 export function renderLearning(found) {
   const head = `<div class="ov-breadcrumb"><button type="button" class="ov-back-btn" data-action="close-learning">&larr; Back</button></div>
     <h2 class="ov-section-head">${esc(LEARNING_TITLE)}</h2>
-    <p class="ov-card-meta">From the learning log on this computer: one line per merge question, answered or skipped. Nothing leaves this computer.</p>`;
+    <p class="ov-card-meta">From the learning log on this computer: one line per merge question, answered or skipped. Nothing leaves this computer.</p>
+    <p class="ov-card-meta ov-settings-link-row">To change when lessons come, or turn them off: ${settingsLink("")}.</p>`;
   const wrap = (body) => `<section class="ov-learning" aria-label="${esc(LEARNING_TITLE)}">${head}${body}</section>`;
   if (!found || found.pending) return wrap(`<p class="ov-card-meta" role="status">Reading the log…</p>`);
   if (found.error) return wrap(`<p class="ov-error" role="alert">Could not show it: ${esc(found.error)}</p>`);
@@ -2209,6 +2213,8 @@ function followLessons(root, shown) {
 
 // #9356: how lessons reach you, set on the page as with `lessons on`. The server keeps the settings and their words.
 export const SETTINGS_TITLE = "How lessons reach you";
+// #9398: Off, as `lessons off` does it; a preset turns lessons back on.
+const OFF_ABOUT = "No lesson opens and no review comes, as with `meet-your-code lessons off`.";
 
 /** The settings panel: three presets, then fine-tuning for how insistent and what the reminder says. `s` is
  * /settings.json; `asked` holds a change in flight (`pending`), the server's refusal (`error`), and whether
@@ -2227,27 +2233,30 @@ export function renderSettings(s, asked = {}) {
     .join("");
   const row = (action, field, options) =>
     Object.entries(options).map(([key, label]) => choice(action, key, label, Boolean(s.on && s[field] === key))).join("");
+  const presetsHtml = `${presets}${choice("set-off", "off", "Off", !s.on, OFF_ABOUT)}`;
+  const study = s.preset === "study-session" ? ` No tab opens when you merge; your one review a day comes at ${s.daily}.` : "";
   const now = !s.on
-    ? "Lessons are off in this folder. Picking one turns them on."
+    ? "Lessons are off in this folder: no lesson opens and no review comes. To turn them back on, pick one of the others below."
     : s.problem
       ? `Lessons are set, but git will not run them: ${s.problem}`
       : s.preset
-      ? `Now: ${s.choices.presets[s.preset].name}.`
+      ? `Now: ${s.choices.presets[s.preset].name}.${study}`
       : "Now: your own mix.";
   return `<section class="ov-settings" aria-label="${esc(SETTINGS_TITLE)}">
       <h2>${esc(SETTINGS_TITLE)}</h2>
       <p class="ov-settings-now">${esc(now)}</p>
-      <div class="ov-settings-presets">${presets}</div>
+      <div class="ov-settings-presets">${presetsHtml}</div>
       <details class="ov-settings-fine"${asked.fine ? " open" : ""}>
         <summary>Fine-tune</summary>
         <h3>How insistent</h3><div class="ov-settings-row">${row("set-insistence", "insistence", s.choices.insistence)}</div>
         <h3>The reminder says</h3><div class="ov-settings-row">${row("set-wording", "wording", s.choices.wordings)}</div>
       </details>
+      ${s.schedule_problem ? `<div class="ov-error">${esc(s.schedule_problem)}</div>` : ""}
       ${asked.error ? `<div class="ov-error">${esc(asked.error)}</div>` : ""}
     </section>`;
 }
 
-const SETTING_OF = { "set-preset": "preset", "set-insistence": "insistence", "set-wording": "wording" };
+const SETTING_OF = { "set-preset": "preset", "set-insistence": "insistence", "set-wording": "wording", "set-off": "off" };
 
 /** Show the settings panel in `el` where this folder keeps lesson settings (/settings.json; none on a 404), and send
  * each choice to the server, which turns lessons on with it as `lessons on` would. */
@@ -2265,12 +2274,10 @@ export async function mountSettings(el, fetchFn = fetch, post = (body) => postJs
     if (!field || asked.pending) return;
     asked = { ...asked, pending: true, error: null };
     draw();
-    const reply = await post({ [field]: target.getAttribute("data-value") });
-    if (reply.error) asked = { ...asked, pending: false, error: reply.error };
-    else {
-      s = reply;
-      asked = { ...asked, pending: false };
-    }
+    const reply = await post(field === "off" ? { off: true } : { [field]: target.getAttribute("data-value") });
+    // A refusal that comes with the settings (Off, done but for a hook it left, #9398) shows them as they now are.
+    if (reply.choices) s = reply;
+    asked = { ...asked, pending: false, error: reply.error || null };
     draw();
   });
   draw();

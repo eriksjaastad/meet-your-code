@@ -37,7 +37,8 @@ PRESETS = {
     },
     "study-session": {
         "name": "Study session",
-        "about": "No tab opens. Lessons wait, marked in a lesson tab you keep open, for a daily review.",
+        "about": "No tab opens when you merge. Lessons wait for one review a day, at {daily}, which opens them "
+        "together in a background tab.",
         "trigger": "merge", "threshold": "behaviour", "insistence": "quiet", "wording": "new", "review": "daily",
     },
 }
@@ -46,10 +47,14 @@ FIELDS = ("trigger", "threshold", "insistence", "wording", "review")
 SAVED = {"insistence": INSISTENCE, "wording": WORDINGS, "review": REVIEWS}  # the fields this module keeps
 
 
-def choices():
-    """Every choice in the words the local page shows them in, so the page keeps no copy of its own."""
+def choices(daily=None):
+    """Every choice in the words the local page shows them in, so the page keeps no copy of its own. `daily` is the
+    daily review's time already set, which a preset keeps (set_review); else the one it would set."""
+    from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
+
     return {
-        "presets": {key: {"name": p["name"], "about": p["about"]} for key, p in PRESETS.items()},
+        "presets": {key: {"name": p["name"], "about": p["about"].format(daily=daily or schedule.DAILY)}
+                    for key, p in PRESETS.items()},
         "insistence": INSISTENCE,
         "wordings": WORDINGS,
     }
@@ -71,7 +76,10 @@ def read(git_dir):
         path = state_file(git_dir, name)
         word = path.read_text().strip() if path.exists() else ""
         found[name] = word if word in SAVED[name] else PRESETS[DEFAULT_PRESET][name]
-    scheduled = schedule.settings(git_dir)
+    try:
+        scheduled = schedule.settings(git_dir)
+    except OSError:  # governance: allow-silent SF002: lessons.settings names the unreadable schedule; Off clears it
+        scheduled = {"daily": None, "weekly": None}
     found["review"] = "+".join(k for k in ("daily", "weekly") if scheduled[k]) or "off"
     return found
 

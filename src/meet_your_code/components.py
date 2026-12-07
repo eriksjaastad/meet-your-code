@@ -5,7 +5,8 @@ JSON to OUT and prints it as text.
 
 Entry points: a [project.scripts] line in the nearest pyproject.toml, an
 `if __name__ == "__main__":` block or a `__main__.py`, a click command or group, and a route or
-hook on a FastAPI or Flask app or router made in that file. One program is one component: a
+hook on a FastAPI or Flask app or router made in that file, or named by a plain from-import of
+the file that makes it. One program is one component: a
 click group with every command and group under it, a web app with every router it includes at
 module level, and entry points that share a function, or whose code calls a click group's own
 function, are one component listing each way in. Each component is grouped by kind from its proven
@@ -46,8 +47,10 @@ CLICK = {("click", "command"), ("click", "group")}
 APPS = {("fastapi", "FastAPI"), ("fastapi", "APIRouter"), ("flask", "Flask"), ("flask", "Blueprint")}
 VERBS = {"get", "post", "put", "patch", "delete", "route", "api_route", "websocket"}
 HOOKS = {"exception_handler", "middleware", "on_event", "errorhandler", "before_request", "after_request"}
+HOOKS |= {"app_errorhandler", "before_app_request", "after_app_request"}  # a Flask blueprint's app-wide hooks
 INCLUDE = {"include_router", "register_blueprint"}
-NO_PATH = "no path from an entry point found by Meet Your Code"
+MADE = "made in this file or imported from the file that makes it"
+NO_PATH ="no path from an entry point found by Meet Your Code"
 # A component is named after its way in that comes first here: a console script, a run file, a
 # top-level click group, a web app, then a click subgroup.
 SCRIPT, RUN, CLICK_TOP, WEB_APP, CLICK_SUB = range(5)
@@ -125,7 +128,7 @@ def _entries(path, charted=None):
         box, files = python_file(path.name, read_bytes(path)), [(path.name, path)]
         found, index, modules, scopes, canon, paths = links(box, files, box["id"], path.parent.resolve())
     by_module = {mod: rel for rel, mod in modules.items() if mod}
-    names, edges, nodes, entries, apps, looks, included, adds = {}, [], {}, [], set(), [], {}, []
+    names, edges, nodes, entries, apps, looks, included, adds, routes = {}, [], {}, [], set(), [], {}, [], []
     loads, unread, moved = {}, [], []
     for rel, file in files:
         root = tree(read_bytes(file))
@@ -211,11 +214,21 @@ def _entries(path, charted=None):
                     verb = fun.child_by_field_name("attribute").text.decode()
                     args = [] if bare else call.child_by_field_name("arguments").named_children
                     at = f" {args[0].text.decode()}" if args and args[0].type == "string" else ""
-                    if verb in VERBS | HOOKS and (rel, obj) in apps:
-                        way = f"{verb.upper() if verb in VERBS else verb}{at} on {obj} in {rel}: {names[cid]}"
-                        entries.append((("routes", rel, obj), way, [cid], (WEB_APP, f"web app {obj} in {rel}")))
-                    elif verb in VERBS or verb in ("command", "group"):
+                    if verb in VERBS | HOOKS:  # proven once every file's apps are known
+                        spec = scope.get(obj)
+                        made = (by_module.get(spec[1]), spec[2]) if spec and spec[0] == "from" else None
+                        routes.append((rel, obj, made, box_of(obj) or obj, cid, verb, at))
+                    elif verb in ("command", "group"):
                         looks.append((box_of(obj) or obj, cid, verb, rel))
+    # A route is proven on an app or router made in its own file, or on one that a plain
+    # from-import names in the file that makes it (`from app.auth import bp`).
+    for rel, obj, made, group, cid, verb, at in routes:
+        home = (rel, obj) if (rel, obj) in apps else made if made in apps else None
+        if home:
+            way = f"{verb.upper() if verb in VERBS else verb}{at} on {obj} in {rel}: {names[cid]}"
+            entries.append((("routes", *home), way, [cid], (WEB_APP, f"web app {home[1]} in {home[0]}")))
+        elif verb in VERBS:
+            looks.append((group, cid, verb, rel))
     # A decorator on a group is a click one only once that group is proven; groups nest.
     parent, groups, more = {}, set(), True
     while more:
@@ -245,7 +258,7 @@ def _entries(path, charted=None):
     def why_not(group, cid, kind, rel):
         if kind == "script":
             return f"console script {cid} = {group}: not a function charted here"
-        what = "a click group" if kind in ("command", "group") else "an app or router made in this file"
+        what = "a click group" if kind in ("command", "group") else f"an app or router {MADE}"
         name = names.get(group, group)
         return f"@{name}.{kind} on {names[cid]} in {rel}: {name} is not proven to be {what}"
 

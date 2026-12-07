@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from meet_your_code.components import COMMANDS, KINDS, NO_PATH, OTHER, SCRIPTS, WEB_PAGES, _kind, find, main, summary
+from meet_your_code.components import COMMANDS, KINDS, MADE, NO_PATH, OTHER, SCRIPTS, WEB_PAGES, _kind, find, main, summary
 from meet_your_code.state import PlanError
 
 MAIN = 'if __name__ == "__main__":\n    main()\n'
@@ -120,10 +120,48 @@ class EntryPointTest(unittest.TestCase):
         comps = {c["name"]: c["ways_in"] for c in result["components"]}
         self.assertEqual(
             sorted(comps["web app app in web.py"]),
-            ['GET "/a" on app in web.py: a()', 'GET "/c" on router in part2.py: c()', 'POST "/b" on router in part.py: b()'],
+            [
+                'GET "/a" on app in web.py: a()',
+                'GET "/c" on router in part2.py: c()',
+                'GET "/e" on other in more.py: e()',  # the app itself, imported under another name
+                'POST "/b" on router in part.py: b()',
+            ],
         )
         self.assertEqual(len(comps), 2)  # alone.py's router is included by nothing
-        self.assertIn("other is not proven to be an app or router made in this file", result["not_proven"][0])
+        self.assertEqual(result["not_proven"], [])
+
+    def test_a_blueprint_imported_from_the_package_that_makes_it_proves_its_routes(self):
+        blueprint = 'from flask import Blueprint\nbp = Blueprint("auth", __name__)\n'
+        result = found(
+            {
+                "app/__init__.py": "",
+                "app/auth/__init__.py": blueprint,
+                "app/auth/routes.py": 'from app.auth import bp\n\n@bp.route("/login")\ndef login():\n    pass\n',
+                "app/auth/hooks.py": "from . import bp\n\n@bp.app_errorhandler(404)\ndef missing(e):\n    pass\n",
+                "app/main/__init__.py": "",
+                "app/main/blueprint.py": blueprint,
+                "app/main/views.py": 'from .blueprint import bp\nfrom .helpers import thing\n\n@bp.route("/")\ndef index():\n    pass\n\n'
+                '@thing.route("/x")\ndef x():\n    pass\n',
+                "app/main/helpers.py": "thing = object()\n",
+                "app/fake/__init__.py": "bp = None\n",
+                "app/fake/routes.py": 'from app.fake import bp\n\n@bp.route("/f")\ndef f():\n    pass\n',
+            }
+        )
+        comps = {c["name"]: sorted(c["ways_in"]) for c in result["components"]}
+        self.assertEqual(
+            comps["web app bp in app/auth/__init__.py"],
+            ['ROUTE "/login" on bp in app/auth/routes.py: login()', "app_errorhandler on bp in app/auth/hooks.py: missing()"],
+        )
+        self.assertEqual(comps["web app bp in app/main/blueprint.py"], ['ROUTE "/" on bp in app/main/views.py: index()'])
+        self.assertEqual(len(comps), 2)
+        self.assertEqual(  # imported, but never assigned from Blueprint, so still not proven
+            sorted(result["not_proven"]),
+            [
+                f"@bp.route on f() in app/fake/routes.py: bp is not proven to be an app or router {MADE}",
+                f"@thing.route on x() in app/main/views.py: thing is not proven to be an app or router {MADE}",
+            ],
+        )
+        self.assertEqual(boxes(result)["app/fake/routes.py:f"], NO_PATH)
 
     def test_bare_click_decorators_are_entry_points_and_a_bare_one_on_an_unknown_name_is_not_proven(self):
         result = found(
@@ -159,7 +197,7 @@ class EntryPointTest(unittest.TestCase):
         result = found({"x.py": 'import cache\n\n@cache.get("/a")\ndef a():\n    pass\n'})
         self.assertEqual(result["components"], [])
         self.assertEqual(
-            result["not_proven"], ["@cache.get on a() in x.py: cache is not proven to be an app or router made in this file"]
+            result["not_proven"], [f"@cache.get on a() in x.py: cache is not proven to be an app or router {MADE}"]
         )
         self.assertEqual(boxes(result)["x.py:a"], NO_PATH)
 

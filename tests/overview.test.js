@@ -773,12 +773,18 @@ test("a teach-worthy change in no part shows its functions at file:line and the 
     file: "lib/auth.ts",
     functions: [{ name: "signIn", line: 73, how: "new" }],
     reasons: ["new function: signIn in lib/auth.ts", "lib/auth.ts now reads a secret or setting from the environment: process.env.ALLOWED_EMAIL_DOMAIN"],
+    plain: ["It adds a new function signIn.", "It now reads a secret or setting from outside the code (process.env.ALLOWED_EMAIL_DOMAIN)."],
   }];
   const html = renderChanges({ drawn: "match", commits: ["feat: restrict sign-in"], parts: [], outside: ["lib/auth.ts", "README.md"], deleted: [], uncharted });
   assert.ok(html.includes("It changed no charted part of your program, only the files below."));
   assert.ok(html.includes("What it changed outside the charted parts"));
   assert.ok(html.includes('New function <span class="mono">signIn</span> at <span class="mono">lib/auth.ts:73</span>'));
-  assert.ok(html.includes("<li>lib/auth.ts now reads a secret or setting from the environment: process.env.ALLOWED_EMAIL_DOMAIN</li>"));
+  // Plain words first (#9400); the parser's exact words fold under them, closed.
+  assert.ok(html.includes('<p class="ov-card-meta">What changed:</p><ul class="ov-changes-files"><li>It adds a new function signIn.</li>'));
+  assert.ok(html.includes('<details class="ov-notice-list"><summary>Exact details</summary>'));
+  assert.ok(html.includes('<li class="mono">lib/auth.ts now reads a secret or setting from the environment: process.env.ALLOWED_EMAIL_DOMAIN</li>'));
+  assert.ok(html.indexOf("What changed:") < html.indexOf("Exact details"));
+  assert.equal(html.includes("What the parser found"), false);
   assert.ok(html.includes('<h3 class="ov-changes-sub">Other changed files in no part</h3>'));
   assert.ok(html.includes('<li class="mono">README.md</li>'));
   assert.equal(html.includes('<li class="mono">lib/auth.ts</li>'), false, "a file shown with its functions is not listed again");
@@ -1436,7 +1442,7 @@ test("a Python component opens to its files, and a file to that component's func
   assert.ok(root.innerHTML.includes('data-action="select-tab" data-tab="group:commands"'));
   assert.ok(root.innerHTML.includes("1 component"));
   assert.equal(root.innerHTML.includes('data-action="open-component"'), false);
-  assert.ok(root.innerHTML.includes("Skipped (2):"));
+  assert.ok(root.innerHTML.includes("Folders left out (2)."));
   click({ "data-action": "select-tab", "data-tab": "group:commands" });
   assert.ok(root.innerHTML.includes('data-action="open-component" data-component="demo"'));
 
@@ -1527,19 +1533,51 @@ test("what was not read is shown: unparsed files, a JavaScript reader failure, u
   data.js_error = "web: no parseable JavaScript/TypeScript files to chart";
   data.packages_unreadable = ["package.json"];
   const html = renderOverview(data);
-  assert.ok(html.includes("Files Meet Your Code could not read (1):"));
+  assert.ok(html.includes("Files Meet Your Code could not read (1).</strong> <span>What they do is left out of the chart and the lessons.</span>"));
   assert.ok(html.includes("broken.py: Python does not accept it"));
-  assert.ok(html.includes("JavaScript / TypeScript was not charted:"));
+  assert.ok(html.includes("JavaScript / TypeScript was not charted.</strong> <span>The chart and the lessons leave that code out.</span>"));
   assert.ok(html.includes("web: no parseable JavaScript/TypeScript files to chart"));
   assert.ok(html.includes("<strong>Could not read:</strong> package.json"));
   data.components.entries_reaching_nothing = ["python setup.py"];
   data.components.not_proven = ["app.get route in web.py: an app or router made in this file"];
   const diag = renderOverview(data);
-  assert.ok(diag.includes("Python: entry points that reach no charted function (1):"));
+  assert.ok(diag.includes("Python: starting points with nothing to show (1)."));
   assert.ok(diag.includes("python setup.py"));
-  assert.ok(diag.includes("Python: entry points Meet Your Code could not prove (1):"));
+  assert.ok(diag.includes("Python: possible starting points left out (1)."));
   const clean = renderHeader({ ...samplePythonData(), skipped: [] });
-  assert.equal(/Skipped|could not read|not charted/i.test(clean), false);
+  assert.equal(/Folders left out|could not read|not charted/i.test(clean), false);
+});
+
+test("each first-screen notice says what it is and whether it matters, with the exact list folded (#9400)", () => {
+  // Rosa's first screen on taxonomy: one page whose code is no function of the project.
+  const taxonomy = { ...sampleJsData(), skipped: [] };
+  taxonomy.js_components = { ...taxonomy.js_components, entries_reaching_nothing: ["web page pages/api/auth/[...nextauth].ts"], not_proven: [] };
+  const rosa = renderHeader(taxonomy);
+  assert.ok(rosa.includes(
+    '<strong>JavaScript / TypeScript: starting points with nothing to show (1).</strong> <span>Your program starts here (a page, command or script), ' +
+      "but Meet Your Code found none of your functions that it runs, so the chart has nothing to draw. " +
+      'This is a gap in the chart, not a fault found in your code.</span><details class="ov-notice-list"><summary>Show it</summary>' +
+      '<ul class="ov-detail-list"><li class="mono">web page pages/api/auth/[...nextauth].ts</li></ul></details>'
+  ), rosa);
+  // Dev's microblog: three commands the reader could not confirm, behind one line and a closed fold.
+  const microblog = { ...samplePythonData(), skipped: [] };
+  microblog.components = { ...microblog.components, entries_reaching_nothing: [], not_proven: ["init", "update", "compile"].map(
+    (fn) => `@translate().command on ${fn}() in app/cli.py: translate() is not proven to be a click group`) };
+  const dev = renderHeader(microblog);
+  assert.ok(dev.includes(
+    "<strong>Python: possible starting points left out (3).</strong> <span>This looks like a page, command or script, but Meet Your Code " +
+      "could not confirm it, so it is not in the chart. This is a gap in the chart, not a fault found in your code.</span>" +
+      '<details class="ov-notice-list"><summary>Show all 3</summary>'
+  ), dev);
+  assert.ok(dev.indexOf("not a fault") < dev.indexOf("@translate().command"), "the meaning comes before the list");
+  // Every notice folds its list, closed, and no title uses the old words.
+  const all = renderHeader({ ...samplePythonData(), not_read: ["a.py: Python does not accept it"], js_error: "web: <x>" });
+  assert.equal(/<details[^>]*\bopen\b/.test(all + rosa + dev), false, "folded by default");
+  for (const html of [all, rosa, dev]) {
+    assert.equal(/entry point|charted function|could not prove|parser/i.test(html), false, html);
+  }
+  assert.ok(all.includes('<summary>Why</summary><p class="mono">web: &lt;x&gt;</p>'));
+  assert.ok(all.includes("<strong>Folders left out (2).</strong> <span>Tests, installed packages and build output are not charted"));
 });
 
 test("the packages panel says what it lists, links each package, and tags its section", () => {
@@ -1558,7 +1596,7 @@ test("the packages panel says what it lists, links each package, and tags its se
   assert.equal(renderPackages([], ["pyproject.toml"], []).includes("No packages declared"), false);
   const named = renderPackages([], [], ["pyproject.toml", "package.json"], ["requirements.txt: -r base.txt"]);
   assert.ok(named.includes("From pyproject.toml, package.json in the project folder only."));
-  assert.ok(named.includes("Declared there but not read (1):"));
+  assert.ok(named.includes("Declared there but not read (1).</strong> <span>These lines point to more packages"));
   assert.ok(named.includes("requirements.txt: -r base.txt"));
   const bare = renderPackages([{ name: "left-pad", spec: "1", registry: "npm", url: "https://www.npmjs.com/package/left-pad", dev: false }]);
   assert.equal(/undefined|null|pkg-summary/.test(bare), false, "a package with no summary shows none");
@@ -1598,7 +1636,12 @@ test("meet-your-code DIR serves the overview, and a click walks component, file,
     await page.locator('[data-component="run"]').click();
     await page.locator('[data-file="pkg/util.py"]').click();
     await page.locator('[data-box-id="pkg/util.py:helper:1"]').waitFor();
-    assert.ok((await page.locator("header").innerText()).includes("broken.py"));
+    // #9400: the notice says what it means; the file list waits in a closed fold until asked for.
+    const header = page.locator("header");
+    assert.match(await header.innerText(), /Files Meet Your Code could not read \(1\)\.\s+What they do is left out of the chart and the lessons\./);
+    assert.equal((await header.innerText()).includes("broken.py"), false);
+    await header.locator("summary", { hasText: "Show it" }).click();
+    assert.ok((await header.innerText()).includes("broken.py"));
     assert.ok(err.includes("could not read broken.py"), err);
     assert.deepEqual(errors, []);
   } finally {
@@ -2082,7 +2125,11 @@ test("a login change in no part still teaches its function and why", { timeout: 
     await shown.waitFor();
     const text = await shown.innerText();
     assert.match(text, /New function signIn at lib\/auth\.ts:5/);
-    assert.match(text, /lib\/auth\.ts now reads a secret or setting from the environment: process\.env\.ALLOWED_EMAIL_DOMAIN/);
+    // #9400: the plain words show; the parser's exact words wait in a closed fold until asked for.
+    assert.match(text, /It now reads a secret or setting from outside the code \(process\.env\.ALLOWED_EMAIL_DOMAIN\)\./);
+    assert.doesNotMatch(text, /from the environment: process\.env/);
+    await shown.locator("summary", { hasText: "Exact details" }).click();
+    assert.match(await shown.innerText(), /lib\/auth\.ts now reads a secret or setting from the environment: process\.env\.ALLOWED_EMAIL_DOMAIN/);
     assert.equal(await page.locator(".ov-empty").innerText(), "It changed no charted part of your program, only the files below.");
     assert.deepEqual(errors, []);
   } finally {

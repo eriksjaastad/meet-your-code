@@ -292,11 +292,37 @@ class TeachTest(unittest.TestCase):
         self.assertTrue(packet["problems"])
         for qid in ("secrets", "network_failures", "architecture"):
             summary = questions[qid]["vibe_summary"]
-            self.assertIn("could not be read", summary, qid)
-            self.assertIn("Meet Your Code lists what it skipped", summary, qid)
-            self.assertNotIn("problems list", summary, qid)  # the page has no list by that name
+            # It names the file and what the lesson may miss (#9400).
+            self.assertIn("Meet Your Code could not read broken.py, so this may miss what it does.", summary, qid)
+            self.assertNotIn("Some of the project", summary, qid)
             self.assertNotIn("runs locally", summary, qid)
             self.assertNotIn("Every charted function", summary, qid)
+
+    def test_the_caveat_says_what_was_missed_and_never_that_a_read_file_was_not(self):
+        """Rosa on taxonomy (#9400): one page with no function of its own read as "some project code could not be
+        read" in every lesson. Each kind of gap now says what it is; many files fold to a count."""
+        def payload(**over):
+            base = {"not_read": [], "packages_unreadable": [], "js_error": None, "skipped": [],
+                    "components": None, "js_components": None}
+            return {**base, **over}
+
+        self.assertEqual(teach.missed(payload()), "")
+        one_start = teach.missed(payload(js_components={"entries_reaching_nothing": ["web page pages/api/auth/[...nextauth].ts"]}))
+        self.assertEqual(one_start, " It could not follow 1 starting point of your program (listed at the top of the "
+                                    "page), so this may miss code it runs.")
+        self.assertNotIn("could not read", one_start)
+        files = [f"f{i}.py: tree-sitter could not read it all" for i in range(5)]
+        self.assertEqual(teach.missed(payload(not_read=files)),
+                         " Meet Your Code could not read f0.py, f1.py, f2.py and 2 more (all listed at the top of the "
+                         "page), so this may miss what they do.")
+        both = teach.missed(payload(js_error="no parser", skipped=["build"],
+                                    components={"not_proven": ["a", "b"], "entries_reaching_nothing": []}))
+        self.assertEqual(both, " It left out the JavaScript / TypeScript code, so this may miss what that code does."
+                               " It could not follow 2 starting points of your program (listed at the top of the page),"
+                               " so this may miss code they run. It did not look inside the folders build.")
+        packet = teach.from_overview({**payload(not_read=["x.py"]), "project": "p", "packages": [], "files": [], "boxes": {},
+                                      "packages_not_read": []})
+        self.assertEqual(packet["unread"], " Meet Your Code could not read x.py, so this may miss what it does.")
 
     def test_reachability_is_not_claimed_when_nothing_was_proven_to_run(self):
         from meet_your_code.teach import from_overview

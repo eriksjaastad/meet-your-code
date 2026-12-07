@@ -420,6 +420,20 @@ class UnchartedTest(WorthCase):
         self.assertIn("new function: signIn in lib/auth.ts", shown["reasons"])
         self.assertIn("lib/auth.ts now reads a secret or setting from the environment: process.env.ALLOWED_EMAIL_DOMAIN",
                       shown["reasons"])
+        self.assertIn("changed code that handles login, secrets or user input: code outside any function in lib/auth.ts",
+                      shown["reasons"])
+        # The same reasons in plain words (#9400): one each, in order, and none says "outside any function" right
+        # after naming the new function signIn; the setup code that holds it is named instead.
+        self.assertEqual(len(shown["plain"]), len(shown["reasons"]))
+        self.assertEqual(shown["plain"][:2], [
+            "It adds a new function signIn.",
+            "It now reads a secret or setting from outside the code (process.env.ALLOWED_EMAIL_DOMAIN).",
+        ])
+        self.assertIn(
+            "Code that handles login, secrets or user input changed in the file's own setup, the code written straight "
+            "in the file rather than in a function of its own. A function written inside that setup, such as one in a "
+            "settings object, counts as part of it.", shown["plain"])
+        self.assertFalse([p for p in shown["plain"] if "outside any function" in p or "parser" in p])
 
     def test_every_lesson_the_hook_opens_has_something_to_show(self):
         """The hook and the page agree: each teaching reason belongs to a changed file, so a change that teaches
@@ -437,6 +451,11 @@ class UnchartedTest(WorthCase):
                 shown = worth.uncharted(self.root, self.base, end, list(files))
                 self.assertEqual([s["file"] for s in shown], list(files))
                 self.assertTrue(all(s["reasons"] for s in shown))
+                for s in shown:  # every teaching reason has its plain form, free of the parser's words (#9400)
+                    self.assertEqual(len(s["plain"]), len(s["reasons"]))
+                    for line in s["plain"]:
+                        self.assertTrue(line, s["reasons"])
+                        self.assertNotRegex(line, r"parser|entry point|charted|raise|except|<module>|\.py|\.toml", s)
                 for f in (f for s in shown for f in s["functions"]):
                     self.assertIsInstance(f["line"], int)
                 git(self.root, "reset", "-q", "--hard", self.base)

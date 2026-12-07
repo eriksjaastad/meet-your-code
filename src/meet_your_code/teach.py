@@ -1316,7 +1316,7 @@ def pair_lesson(packet: dict, lid: str) -> dict:
     meet = max(common, key=lambda s: (bool(la[s]["walk"]) and bool(lb[s]["walk"]), bool(la[s]["walk"] or lb[s]["walk"])), default="")
     sides = [(a, la[meet]), (b, lb[meet])] if meet else []
     question = f"How do {a} and {b} work together?"
-    unread = " Some of the project could not be read, so there may be a path it did not see." if packet.get("problems") else ""
+    unread = packet.get("unread") or ""
     if other != language:
         vibe = (
             f"{a} is {language.capitalize()} and {b} is {other.capitalize()}: Meet Your Code does not follow calls from "
@@ -1484,17 +1484,45 @@ def _safe_problems(payload: dict) -> list[str]:
     return []
 
 
+def _some(names: list[str]) -> str:
+    """Up to three `names`, then how many more, in a sentence."""
+    shown = ", ".join(names[:3])
+    return shown if len(names) <= 3 else f"{shown} and {len(names) - 3} more (all listed at the top of the page)"
+
+
+def missed(payload: dict) -> str:
+    """What every lesson may miss, in plain words, or "" when the whole project was read (#9400). An absence
+    ("no network calls") is only as good as what was read, so each lesson ends with this; it names what was not
+    read and what that means for the lesson, never more than the overview found."""
+    files = [str(item).split(": ", 1)[0] for item in payload.get("not_read") or []]
+    files += list(payload.get("packages_unreadable") or [])
+    starts = sum(
+        len((payload.get(key) or {}).get(field) or [])
+        for key in ("components", "js_components")
+        for field in ("entries_reaching_nothing", "not_proven")
+    )
+    said = []
+    if files:
+        what = "it does" if len(files) == 1 else "they do"
+        said.append(f"Meet Your Code could not read {_some(files)}, so this may miss what {what}.")
+    if payload.get("js_error"):
+        said.append("It left out the JavaScript / TypeScript code, so this may miss what that code does.")
+    if starts:
+        said.append(
+            f"It could not follow {starts} starting {'point' if starts == 1 else 'points'} of your program (listed at "
+            f"the top of the page), so this may miss code {'it runs' if starts == 1 else 'they run'}."
+        )
+    if payload.get("skipped"):
+        said.append(f"It did not look inside the folders {_some(list(payload['skipped']))}.")
+    return " " + " ".join(said) if said else ""
+
+
 def from_overview(payload: dict, why_payload: dict | None = None) -> dict:
     """Build the deterministic teaching curriculum packet from an existing `overview.build` `payload`."""
     boxes_dict = payload.get("boxes") or {}
     sorted_b = _sorted_boxes(boxes_dict)
     problems = _safe_problems(payload)
-    # An absence ("no network calls") is only as good as what was read: say when it wasn't everything.
-    unread = (
-        " Some of the project could not be read, so there may be more than this (Meet Your Code lists what it skipped)."
-        if problems or payload.get("skipped") or payload.get("not_read") or payload.get("js_error")
-        else ""
-    )
+    unread = missed(payload)
     questions = [
         _secrets_question(sorted_b, unread),
         _network_failures_question(sorted_b, unread),
@@ -1514,6 +1542,7 @@ def from_overview(payload: dict, why_payload: dict | None = None) -> dict:
         "lessons": component_lessons(payload, unread),
         "links": pair_links(payload),
         "problems": problems,
+        "unread": unread,
         "box_ids": [b["id"] for b in sorted_b],
     }
     if why_payload is not None:

@@ -325,6 +325,22 @@
       gap: 5px;
     }
 
+    /* The exact list folds under the plain meaning, closed by default (#9400). */
+    details.ov-notice-list {
+      flex-basis: 100%;
+    }
+
+    details.ov-notice-list summary {
+      cursor: pointer;
+      font-weight: 700;
+      color: var(--accent);
+      user-select: none;
+    }
+
+    details.ov-notice-list[open] summary {
+      margin-bottom: 6px;
+    }
+
     .ov-notice .ov-detail-list li {
       background: var(--paper-tint);
       border: 1px solid var(--rule);

@@ -767,6 +767,35 @@ test("without a merge the page is as before, and a merge the server could not re
   assert.ok(long.includes("<li>+50 more</li>"));
 });
 
+test("a teach-worthy change in no part shows its functions at file:line and the parser's reasons (#9399)", () => {
+  // The taxonomy step-4 shape: a signIn callback added to the NextAuth options in lib/auth.ts, which no part owns.
+  const uncharted = [{
+    file: "lib/auth.ts",
+    functions: [{ name: "signIn", line: 73, how: "new" }],
+    reasons: ["new function: signIn in lib/auth.ts", "lib/auth.ts now reads a secret or setting from the environment: process.env.ALLOWED_EMAIL_DOMAIN"],
+  }];
+  const html = renderChanges({ drawn: "match", commits: ["feat: restrict sign-in"], parts: [], outside: ["lib/auth.ts", "README.md"], deleted: [], uncharted });
+  assert.ok(html.includes("It changed no charted part of your program, only the files below."));
+  assert.ok(html.includes("What it changed outside the charted parts"));
+  assert.ok(html.includes('New function <span class="mono">signIn</span> at <span class="mono">lib/auth.ts:73</span>'));
+  assert.ok(html.includes("<li>lib/auth.ts now reads a secret or setting from the environment: process.env.ALLOWED_EMAIL_DOMAIN</li>"));
+  assert.ok(html.includes('<h3 class="ov-changes-sub">Other changed files in no part</h3>'));
+  assert.ok(html.includes('<li class="mono">README.md</li>'));
+  assert.equal(html.includes('<li class="mono">lib/auth.ts</li>'), false, "a file shown with its functions is not listed again");
+  // Drawn from another commit: the same detail, never a claim about parts.
+  const other = renderChanges({ drawn: "other_commit", commits: [], parts: [], outside: ["lib/auth.ts"], deleted: [], uncharted });
+  assert.ok(other.includes("What it changed, file by file"));
+  assert.equal(other.includes("It changed no charted part"), false);
+  assert.equal(other.includes("Changed files</h3>"), false, "nothing left to list");
+  // Escaped, and a function without a line names the file alone.
+  const odd = renderChanges({ drawn: "match", commits: [], parts: [], outside: ["<a>.ts"], deleted: [],
+    uncharted: [{ file: "<a>.ts", functions: [{ name: "<b>", line: null, how: "changed" }], reasons: [] }] });
+  assert.ok(odd.includes('Changed function <span class="mono">&lt;b&gt;</span> at <span class="mono">&lt;a&gt;.ts</span>'));
+  assert.equal(odd.includes("What the parser found"), false);
+  const failed = renderChanges({ drawn: "match", commits: [], parts: [], outside: ["a.ts"], deleted: [], uncharted_error: "Could not read <x>" });
+  assert.ok(failed.includes('<p class="ov-error" role="alert">Could not read &lt;x&gt;</p>'));
+});
+
 test("changed parts come first in their lists, and a JavaScript one opens under its own language", () => {
   const data = { ...samplePythonData(), js_components: sampleJsData().js_components };
   Object.assign(data.boxes, sampleJsData().boxes);
@@ -2006,6 +2035,58 @@ test("a second change teaches only the new part, after a server restart", { time
     assert.deepEqual(lines.map((l) => [l.from, l.to, l.parts]), [[first, second, ["component:python:a"]], [first, third, ["component:python:b"]]]);
   } finally {
     server.run.kill();
+    await browser?.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// #9399 in a real browser: the taxonomy step-4 shape. A signIn callback added to the NextAuth options in lib/auth.ts,
+// a file no part owns, is worth a lesson, so the lesson shows the new function at file:line and the parser's reasons.
+test("a login change in no part still teaches its function and why", { timeout: 90_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "myc-uncharted-"));
+  const home = mkdtempSync(join(tmpdir(), "myc-home-"));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
+  delete env.MEET_YOUR_CODE_MODEL;
+  delete env.ASBUILT_MODEL;
+  const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
+  const commit = (message) => (git("add", "-A"), git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message), git("rev-parse", "HEAD"));
+  const auth = (callback) => `import { NextAuthOptions } from "next-auth"\n\nexport const authOptions: NextAuthOptions = {\n  callbacks: {\n${callback}    async session({ session }) {\n      return session\n    },\n  },\n}\n`;
+  git("init", "-q");
+  mkdirSync(join(dir, "lib"));
+  mkdirSync(join(dir, "app"));
+  writeFileSync(join(dir, "lib/auth.ts"), auth(""));
+  writeFileSync(join(dir, "app/page.tsx"), "export default function Page() {\n  return <p>Hi</p>\n}\n");
+  const from = commit("first");
+  writeFileSync(join(dir, "lib/auth.ts"), auth("    async signIn({ user }) {\n      return !!user.email?.endsWith(process.env.ALLOWED_EMAIL_DOMAIN)\n    },\n"));
+  const to = commit("feat: restrict sign-in to our company email domain");
+  const run = spawn("uv", ["run", "-q", "meet-your-code", dir, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"], signal: t.signal, env });
+  const address = new Promise((resolve, reject) => {
+    let out = "";
+    run.stdout.on("data", (part) => {
+      out += part;
+      const found = out.match(/http:\/\/127\.0\.0\.1:\d+\//);
+      if (found) resolve(found[0]);
+    });
+    run.on("exit", (code) => reject(new Error(`meet-your-code exited ${code} before printing its address`)));
+  });
+  address.catch(() => {});
+  let browser;
+  try {
+    browser = await chromium.launch({ args: ["--use-mock-keychain"] });
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.goto(`${await address}?from=${from}&to=${to}`);
+    const shown = page.locator(".ov-uncharted");
+    await shown.waitFor();
+    const text = await shown.innerText();
+    assert.match(text, /New function signIn at lib\/auth\.ts:5/);
+    assert.match(text, /lib\/auth\.ts now reads a secret or setting from the environment: process\.env\.ALLOWED_EMAIL_DOMAIN/);
+    assert.equal(await page.locator(".ov-empty").innerText(), "It changed no charted part of your program, only the files below.");
+    assert.deepEqual(errors, []);
+  } finally {
+    run.kill();
     await browser?.close();
     rmSync(dir, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });

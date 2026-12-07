@@ -10,7 +10,18 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import parse_qs
 
-from meet_your_code import changes, insist, learning, lessons, overview, schedule, taught, teach, teacher
+from meet_your_code import (
+    changes,
+    insist,
+    learning,
+    lessons,
+    overview,
+    schedule,
+    taught,
+    teach,
+    teacher,
+    worth,
+)
 from meet_your_code.connections import ConnectionFailed, Mock
 from meet_your_code.state import PlanError
 
@@ -236,6 +247,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._write_json(400, {"error": str(exc)})
         except OSError as exc:
             return self._write_json(500, {"error": f"could not read what was taught before: {exc}"})
+        # What the lesson teaches for changed files in no part (#9399): their functions and the parser's reasons. The
+        # lesson's parts still show when these cannot be read; the page says why they are missing.
+        try:
+            found["uncharted"] = worth.uncharted(snap["root"], start, end, found["outside"])
+        except (PlanError, OSError) as exc:
+            found["uncharted_error"] = f"Could not read what changed outside the charted parts: {exc}"
         if review:  # a scheduled session also counts the small changes no lesson opened for (#9351)
             try:
                 found.update({"review": review, "quiet": schedule.quiet_counts(snap["root"], start, end)})

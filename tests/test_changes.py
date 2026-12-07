@@ -213,6 +213,18 @@ class ChangesServerTest(MergeCase):
         found = json.loads(body)
         self.assertEqual([p["name"] for p in found["parts"]], ["alpha", "helpers.py", "go", "h.js"])
         self.assertEqual(found["deleted"], ["old.py"])
+        self.assertEqual(found["uncharted"], [], "a README change in no part has nothing to teach")
+
+    def test_a_failure_reading_changes_outside_the_parts_is_said_and_the_parts_still_show(self):
+        server = self.serve(self.snap)
+        with mock.patch("meet_your_code.worth.classify", side_effect=PlanError("git diff did not answer in 10 s")):
+            status, body = self.get(server, f"/changes.json?from={self.start}&to={self.end}")
+        self.assertEqual(status, 200)
+        found = json.loads(body)
+        self.assertEqual(len(found["parts"]), 4)
+        self.assertNotIn("uncharted", found)
+        self.assertEqual(found["uncharted_error"],
+                         "Could not read what changed outside the charted parts: git diff did not answer in 10 s")
 
     def test_a_bad_range_is_a_400_with_the_reason(self):
         server = self.serve(self.snap)

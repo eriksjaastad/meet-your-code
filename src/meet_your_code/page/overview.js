@@ -1216,21 +1216,47 @@ export function renderChanges(changes, data = {}, teach = undefined, merge = {})
       ? `<h3 class="ov-changes-sub">${esc(title)}</h3><ul class="ov-changes-files">${items.map((f) => `<li class="mono">${esc(f)}</li>`).join("")}</ul>`
       : "";
   const more = total > commits.length ? `<li>+${esc(total - commits.length)} more</li>` : "";
+  const outside = renderUncharted(changes.uncharted, Boolean(unplaced));
+  const shown = new Set(list(changes.uncharted).map((u) => u?.file));
   // The small changes no lesson opened for, as counts, after the commits: the overview before the lessons.
   const quiet = list(changes.quiet).map((q) => q?.what).filter((w) => typeof w === "string");
   return `<section class="ov-changes" aria-label="${esc(title)}">
     ${head}
     ${cards || taught ? `<p class="ov-card-meta">${esc(MARKS_NOTE)}</p>` : ""}
+    ${typeof changes.uncharted_error === "string" ? `<p class="ov-error" role="alert">${esc(changes.uncharted_error)}</p>` : ""}
     ${changes.recorded?.error ? `<p class="ov-error" role="alert">Could not note what this lesson taught, so the next one may teach it again: ${esc(changes.recorded.error)}</p>` : ""}
     ${unplaced ? `<p class="ov-notice" role="alert">${esc(unplaced)}</p>` : ""}
     ${commits.length ? `<ul class="ov-changes-commits">${commits.map((c) => `<li>${esc(c)}</li>`).join("")}${more}</ul>` : ""}
     ${quiet.length ? `<p class="ov-card-meta ov-quiet">Small changes, no lesson needed: ${quiet.map(esc).join(", ")}.</p>` : ""}
-    ${cards ? `<h3 class="ov-changes-sub">Parts of your program it changed</h3><div class="ov-grid">${cards}</div>` : unplaced || taught ? "" : `<p class="ov-empty">It changed no charted part of your program.</p>`}
+    ${cards ? `<h3 class="ov-changes-sub">Parts of your program it changed</h3><div class="ov-grid">${cards}</div>` : unplaced || taught ? "" : `<p class="ov-empty">It changed no charted part of your program${outside ? ", only the files below" : ""}.</p>`}
     ${taught ? `<h3 class="ov-changes-sub">Already taught, unchanged since</h3><div class="ov-grid">${taught}</div>` : ""}
-    ${named(unplaced ? "Changed files" : "Changed files in no part", strings(changes.outside))}
+    ${outside}
+    ${named(unplaced ? (outside ? "Other changed files" : "Changed files") : outside ? "Other changed files in no part" : "Changed files in no part", strings(changes.outside).filter((f) => !shown.has(f)))}
     ${named("Deleted files", strings(changes.deleted))}
     ${renderMergeQuestion(changes, mergeLesson(changes, teach), merge)}
   </section>`;
+}
+
+const HOW_CHANGED = { new: "New function", changed: "Changed function" };
+
+/** The changed files in no part that the parser found something in (#9399): each one's new or changed functions at
+ * file:line, and the parser's reasons in its own words. A lesson opened for login code in a file no part owns still
+ * teaches it. "" when there are none. */
+export function renderUncharted(uncharted, unplaced = false) {
+  const items = list(uncharted).filter((u) => typeof u?.file === "string");
+  if (!items.length) return "";
+  const item = (u) => {
+    const fns = list(u.functions).filter((f) => typeof f?.name === "string");
+    const reasons = strings(u.reasons);
+    const where = (f) => (Number.isInteger(f.line) ? `${u.file}:${f.line}` : u.file);
+    return `<div class="ov-uncharted">
+      <p class="mono ov-path">${esc(u.file)}</p>
+      ${fns.length ? `<ul class="ov-changes-files">${fns.map((f) => `<li>${esc(HOW_CHANGED[f.how] || "Function")} <span class="mono">${esc(f.name)}</span> at <span class="mono">${esc(where(f))}</span></li>`).join("")}</ul>` : ""}
+      ${reasons.length ? `<p class="ov-card-meta">What the parser found:</p><ul class="ov-changes-files">${reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}
+    </div>`;
+  };
+  const title = unplaced ? "What it changed, file by file" : "What it changed outside the charted parts";
+  return `<h3 class="ov-changes-sub">${esc(title)}</h3>${items.map(item).join("")}`;
 }
 
 /** The lesson whose question a merge asks (#9327): the first new part's own, the one its Practice your answer asks.

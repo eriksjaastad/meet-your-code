@@ -124,8 +124,9 @@ def _diff(root, start, end):
 def _empty():
     """The facts of a file that is not there. defs: {qualified name: (shape with strings, shape without)};
     calls: {(owner, resolved callee)}; names: {bound name: (module, name in it)}; access: {(owner, kind, what)};
-    sensitive: owners that handle login, secrets or user input; fails: Counter per owner."""
-    return {"exact": "", "shape": "", "defs": {}, "calls": set(), "imports": set(), "names": {}, "routes": set(),
+    sensitive: owners that handle login, secrets or user input; fails: Counter per owner; lines: {qualified name:
+    the line its definition starts on}."""
+    return {"exact": "", "shape": "", "defs": {}, "lines": {}, "calls": set(), "imports": set(), "names": {}, "routes": set(),
             "fails": Counter(), "hosts": set(), "marks": Counter(), "access": set(), "sensitive": set(), "toplevel": ""}
 
 
@@ -223,6 +224,7 @@ class _PythonFacts(ast.NodeVisitor):
         qual = ".".join([*self.stack, node.name])
         holder = ast.Module(body=[node], type_ignores=[])
         self.facts["defs"][qual] = (_dump(holder, False, ""), _dump(holder, True, ""))
+        self.facts["lines"][qual] = node.lineno
         for deco in node.decorator_list:
             if _GUARD.search(_dotted(deco) or ""):
                 self.facts["sensitive"].add(qual)
@@ -451,6 +453,7 @@ def _javascript(name, text):
             stack = [*stack, own]
             body = _js_function_body(node)
             facts["defs"][".".join(stack)] = (_js_leaves(body, False, own), _js_leaves(body, True, own))
+            facts["lines"][".".join(stack)] = node.start_point[0] + 1
         owner = ".".join(stack) or MODULE
         spelled = ""
         if node.type == "call_expression":
@@ -730,21 +733,40 @@ def _imported_at(root, commit, package, local):
     return False
 
 
+def _functions(old, new):
+    """[{"name", "line", "how"}] for the definitions in `new` that are new ("new") or whose code changed ("changed")
+    since `old`, in line order; a definition only renamed, or only reworded in its comments, is neither."""
+    old = old or _empty()
+    renames = _renames(old, new)
+    found = []
+    for name, (exact, _shape) in new["defs"].items():
+        before = old["defs"].get(renames.get(name, name))
+        if before is None or before[0] != exact:
+            found.append({"name": name, "line": new["lines"].get(name), "how": "new" if before is None else "changed"})
+    return sorted(found, key=lambda f: (f["line"] or 0, f["name"]))
+
+
 def classify(root, start, end):
-    """{"weight": "big"|"behaviour"|"code"|"", "reasons": [(weight, why)]} for the change start..end."""
+    """{"weight": "big"|"behaviour"|"code"|"", "reasons": [(weight, why)], "files": {path: {"reasons": [(weight,
+    why)], "functions": [...]}}} for the change start..end. Every reason belongs to one changed file, so a lesson
+    can show, for a file in no charted part, why it was opened and which functions changed (#9399)."""
     root = Path(root)
     for sha in (start, end):
         if not isinstance(sha, str) or not changes.SHA.fullmatch(sha):
             raise PlanError(f"not a full commit id: {sha!r}")
-    reasons, code, seen = [], [], {}
+    files, code, seen = {}, [], {}
+
+    def note(path, *found):
+        files.setdefault(path, {"reasons": [], "functions": []})["reasons"].extend(found)
+
     for status, old_path, new_path in _diff(root, start, end):
         path = new_path or old_path
         what = kind(path)
         if what in ("python", "javascript"):
             if status.startswith("R100") and kind(old_path) == what:
-                reasons.append(("code", f"moved {old_path} to {new_path}"))
+                note(path, ("code", f"moved {old_path} to {new_path}"))
             elif new_path is None:
-                reasons.append(("code", f"removed {old_path}"))
+                note(path, ("code", f"removed {old_path}"))
             else:
                 read = _python if what == "python" else _javascript
                 new = read(new_path, _show(root, end, new_path))
@@ -752,19 +774,19 @@ def classify(root, start, end):
                 old_text = _show(root, start, old_path) if old_path and kind(old_path) == what else None
                 old = read(old_path, old_text) if old_text is not None else None
                 if new is None or old_text is not None and old is None:
-                    reasons.append(("behaviour", f"the parser could not read {path}, so it is taught"))
+                    note(path, ("behaviour", f"the parser could not read {path}, so it is taught"))
                 else:
                     code.append((path, old, new))
         elif what == "manifest":
             old_text = _show(root, start, old_path) if old_path else None
             new_text = _show(root, end, new_path) if new_path else None
-            reasons.extend(_compare_manifest(path, old_text, new_text))
+            note(path, *_compare_manifest(path, old_text, new_text))
         elif what == "page" and old_path is None:
-            reasons.append(("big", f"new page: {path}"))
+            note(path, ("big", f"new page: {path}"))
         else:
             words = {"test": "tests only", "docs": "docs or wording", "style": "styles", "lock": "lock file",
                      "page": "page wording or markup"}.get(what, "config or other files")
-            reasons.append(("", f"{words}: {path}"))
+            note(path, ("", f"{words}: {path}"))
     if code:
         local = _local_names(root, end)
 
@@ -780,10 +802,31 @@ def classify(root, start, end):
                 for stem in _file_stems(path):
                     renamed[(stem, new_name.rsplit(".", 1)[-1])] = old_name.rsplit(".", 1)[-1]
         for path, old, new in code:
-            reasons.extend(_compare(path, old, new, local, known, renamed))
+            note(path, *_compare(path, old, new, local, known, renamed))
+            files[path]["functions"] = _functions(old, new)
+    # Files without code first, as they were always listed, then the code files.
+    compared = [path for path, _, _ in code]
+    order = [p for p in files if p not in compared] + compared
+    reasons = [reason for path in order for reason in files[path]["reasons"]]
     weights = {weight for weight, _ in reasons}
     top = next((w for w in ("big", "behaviour", "code") if w in weights), "")
-    return {"weight": top, "reasons": reasons}
+    return {"weight": top, "reasons": reasons, "files": files}
+
+
+def uncharted(root, start, end, paths):
+    """[{"file", "functions", "reasons"}] for each of `paths` (changed files the overview puts in no part) that the
+    parser has something to say about: its new or changed functions with their lines, and why the change weighs what
+    it does, in classify's words. A file only tests, docs or styles touched says nothing and is left out."""
+    if not paths:
+        return []
+    verdict = classify(root, start, end)
+    found = []
+    for path in paths:
+        facts = verdict["files"].get(path) or {"reasons": [], "functions": []}
+        reasons = [why for weight, why in facts["reasons"] if weight]
+        if reasons or facts["functions"]:
+            found.append({"file": path, "functions": facts["functions"], "reasons": reasons})
+    return found
 
 
 def teaches(verdict, threshold=DEFAULT):

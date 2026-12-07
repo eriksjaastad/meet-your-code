@@ -9,7 +9,7 @@ from unittest import mock
 
 from test_changes import GIT_ENV, commit, git
 
-from meet_your_code import worth
+from meet_your_code import changes, overview, worth
 
 APP = '''\
 """The app."""
@@ -366,6 +366,87 @@ class ThresholdTest(WorthCase):
     def test_only_commit_ids_are_classified(self):
         with self.assertRaises(worth.PlanError):
             worth.classify(self.root, "HEAD", self.base)
+
+
+AUTH_TS = '''\
+import { NextAuthOptions } from "next-auth"
+import GitHubProvider from "next-auth/providers/github"
+
+export const authOptions: NextAuthOptions = {
+  providers: [GitHubProvider({ clientId: process.env.GITHUB_CLIENT_ID })],
+  callbacks: {
+    async session({ token, session }) {
+      return session
+    },
+  },
+}
+'''
+SIGN_IN = '''\
+  callbacks: {
+    async signIn({ user }) {
+      const allowed = process.env.ALLOWED_EMAIL_DOMAIN
+      if (!allowed) {
+        return true
+      }
+      return !!user.email?.toLowerCase().endsWith(`@${allowed.toLowerCase()}`)
+    },
+'''
+PAGE_TSX = 'import { authOptions } from "../lib/auth"\nexport default function Page() {\n  return <p>{String(authOptions)}</p>\n}\n'
+
+
+class UnchartedTest(WorthCase):
+    """A teach-worthy change in a file no part owns still has something to teach (#9399): the taxonomy step-4 shape,
+    a signIn callback added to the NextAuth options object in lib/auth.ts."""
+
+    def test_a_callback_added_in_an_options_object_in_no_part_is_shown_with_its_line_and_reasons(self):
+        (self.root / "lib").mkdir()
+        (self.root / "lib/auth.ts").write_text(AUTH_TS)
+        (self.root / "app").mkdir()
+        (self.root / "app/page.tsx").write_text(PAGE_TSX)
+        start = commit(self.root, "auth")
+        (self.root / "lib/auth.ts").write_text(AUTH_TS.replace("  callbacks: {\n", SIGN_IN))
+        end = commit(self.root, "feat: restrict sign-in to our company email domain")
+
+        verdict = worth.classify(self.root, start, end)
+        self.assertTrue(worth.teaches(verdict), verdict["reasons"])
+        found = changes.changes(changes.snapshot(self.root), overview.build(self.root), start, end)
+        self.assertEqual(found["drawn"], "match")
+        self.assertNotIn("lib/auth.ts", {f for p in found["parts"] for f in p["files"]}, "no part owns it")
+        self.assertIn("lib/auth.ts", found["outside"])
+
+        [shown] = worth.uncharted(self.root, start, end, found["outside"])
+        self.assertEqual(shown["file"], "lib/auth.ts")
+        self.assertEqual(shown["functions"], [{"name": "signIn", "line": 7, "how": "new"}])
+        self.assertIn("new function: signIn in lib/auth.ts", shown["reasons"])
+        self.assertIn("lib/auth.ts now reads a secret or setting from the environment: process.env.ALLOWED_EMAIL_DOMAIN",
+                      shown["reasons"])
+
+    def test_every_lesson_the_hook_opens_has_something_to_show(self):
+        """The hook and the page agree: each teaching reason belongs to a changed file, so a change that teaches
+        always shows something for its files outside the parts, and changed functions carry their lines."""
+        for files in ({"helpers.py": HELPERS + "\n\ndef third():\n    return 'z'\n"},
+                      {"pyproject.toml": '[project]\nname = "demo"\ndependencies = ["flask", "requests"]\n'},
+                      {"jobs.py": JOBS.replace("return 7", "raise ValueError('no')")},
+                      {"broken.py": "def (:\n"}):
+            with self.subTest(files=list(files)):
+                for name, text in files.items():
+                    (self.root / name).write_text(text)
+                end = commit(self.root, "change")
+                verdict = worth.classify(self.root, self.base, end)
+                self.assertTrue(worth.teaches(verdict))
+                shown = worth.uncharted(self.root, self.base, end, list(files))
+                self.assertEqual([s["file"] for s in shown], list(files))
+                self.assertTrue(all(s["reasons"] for s in shown))
+                for f in (f for s in shown for f in s["functions"]):
+                    self.assertIsInstance(f["line"], int)
+                git(self.root, "reset", "-q", "--hard", self.base)
+
+    def test_files_that_say_nothing_are_left_out(self):
+        (self.root / "README.md").write_text("more\n")
+        (self.root / "tests/test_app.py").write_text("def test_z():\n    assert 2\n")
+        end = commit(self.root, "docs")
+        self.assertEqual(worth.uncharted(self.root, self.base, end, ["README.md", "tests/test_app.py"]), [])
+        self.assertEqual(worth.uncharted(self.root, self.base, end, []), [])
 
 
 class KindTest(unittest.TestCase):

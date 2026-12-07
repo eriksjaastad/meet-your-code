@@ -37,7 +37,8 @@ PRESETS = {
     },
     "study-session": {
         "name": "Study session",
-        "about": "No tab opens. Lessons wait, marked in a lesson tab you keep open, for a daily review.",
+        "about": "No tab opens when you merge. Lessons wait for one review a day, at {daily}, which opens them "
+        "together in a background tab.",
         "trigger": "merge", "threshold": "behaviour", "insistence": "quiet", "wording": "new", "review": "daily",
     },
 }
@@ -48,8 +49,11 @@ SAVED = {"insistence": INSISTENCE, "wording": WORDINGS, "review": REVIEWS}  # th
 
 def choices():
     """Every choice in the words the local page shows them in, so the page keeps no copy of its own."""
+    from meet_your_code import schedule  # here, not at the top: schedule imports lessons, which imports this module
+
     return {
-        "presets": {key: {"name": p["name"], "about": p["about"]} for key, p in PRESETS.items()},
+        "presets": {key: {"name": p["name"], "about": p["about"].format(daily=schedule.DAILY)}
+                    for key, p in PRESETS.items()},
         "insistence": INSISTENCE,
         "wordings": WORDINGS,
     }

@@ -1080,6 +1080,17 @@
       margin-left: auto;
     }
 
+    /* #9398: the jump to how lessons reach you waits for that panel, holding its place so nothing moves when it shows */
+    a.ov-back-btn {
+      text-decoration: none;
+    }
+    body:has(#lesson-settings:empty) .ov-settings-link {
+      visibility: hidden;
+    }
+    body:has(#lesson-settings:empty) .ov-settings-link-row {
+      display: none;
+    }
+
     .ov-learning-total {
       font-size: 17px;
       color: var(--ink);

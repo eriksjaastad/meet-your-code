@@ -265,12 +265,14 @@ def describe(values):
 
 def settings(cwd="."):
     """Every setting in force here, whether lessons are on (`on`), the preset they match (None: off, or a custom mix),
-    the reminder waiting in this checkout, and why git would not run the hook (`problem`, None when it would).
-    The trigger is None while lessons are off."""
+    the reminder waiting in this checkout, why git would not run the hook (`problem`, None when it would), and the
+    daily review's time (`daily`, "HH:MM" or None), which the page names (#9398). The trigger is None while lessons
+    are off."""
     git_dir = _common_dir(cwd)
     trigger = _saved_trigger(cwd, git_dir)
     on = trigger in TRIGGERS
     found = {"on": on, "trigger": trigger if on else None, "threshold": saved_threshold(git_dir), **insist.read(git_dir)}
+    found["daily"] = schedule.settings(git_dir)["daily"]
     found["preset"] = insist.preset_of(found) if on else None
     found["reminder"] = insist.waiting(_git(cwd, "rev-parse", "--absolute-git-dir"), git_dir)
     found["problem"] = _hook_problem(cwd, hook_path(cwd, TRIGGERS[trigger])) if on else None
@@ -304,17 +306,31 @@ def _hook_problem(cwd, path):
 
 
 def turn_off(cwd="."):
-    """Remove our hooks (and a watcher an older version started); a hook someone else wrote is left and named."""
-    path = hook_path(cwd)
-    if path is None:
-        return _fail("lessons off runs inside a git repository.")
+    """`lessons off`: say what `stop` did, or why a hook was left (exit 1 then)."""
+    try:
+        said = stop(cwd)
+    except Refused as exc:
+        return _fail(str(exc))
+    for line in said:
+        print(f"meet-your-code: {line}")
+    return 0
+
+
+def stop(cwd="."):
+    """Turn lessons off here: the scheduled review and snooze with their launchd agent (#9351), a watcher an older
+    version started, the saved settings and our hooks. The CLI and the local page's Off (#9398) both come here, so
+    Off means the same from either. The lines saying what was done; Refused, once the rest is done, naming a
+    post-merge hook someone else wrote, which is left."""
+    if hook_path(cwd) is None:
+        raise Refused("lessons off runs inside a git repository.")
     git_dir = _common_dir(cwd)
+    said = ["scheduled review and snooze removed."] if schedule.turn_off(cwd) else []
     watcher = _stop_watcher(git_dir)
     for name in ("trigger", "threshold"):
         _state(git_dir, name).unlink(missing_ok=True)  # governance: allow-delete DS001: our own saved settings, which lessons on writes
     insist.forget(git_dir, _git(cwd, "rev-parse", "--absolute-git-dir"))
     if watcher:
-        print(f"meet-your-code: stopped the saved-edits watcher an older version started (process {watcher}).")
+        said.append(f"stopped the saved-edits watcher an older version started (process {watcher}).")
     removed, foreign = [], []
     for name in TRIGGERS.values():
         hook = hook_path(cwd, name)
@@ -324,10 +340,10 @@ def turn_off(cwd="."):
         elif name == "post-merge" and (hook.exists() or hook.is_symlink()):
             foreign.append(hook)  # someone else's post-commit is no business of ours; a post-merge was named before
     if foreign:
-        return _fail(f"{foreign[0]} was not written by Meet Your Code, so it was left alone.")
-    print(f"meet-your-code: lessons off. Removed {', '.join(removed)}" if removed else
-          "meet-your-code: lessons off." if watcher else "meet-your-code: lessons were already off.")
-    return 0
+        raise Refused("\n".join([*said, f"{foreign[0]} was not written by Meet Your Code, so it was left alone."]))
+    said.append(f"lessons off. Removed {', '.join(removed)}" if removed else
+                "lessons off." if said else "lessons were already off.")
+    return said
 
 
 def status(cwd="."):
@@ -777,8 +793,6 @@ def main(argv):
             return turn_on(preset=args.preset, trigger=args.trigger, threshold=args.threshold,
                            insistence=args.insistence, wording=args.wording)
         if args.action == "off":
-            if hook_path() is not None and schedule.turn_off():
-                print("meet-your-code: scheduled review and snooze removed.")
             return turn_off()
         if args.action == "status":
             code = status()

@@ -345,8 +345,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def settings(self):
         """GET: how lessons reach you here (#9356): lessons.settings. POST `{"preset"}`, `{"insistence"}` or
-        `{"wording"}` (or several): turn lessons on with them, as `lessons on` does, and answer the settings now in
-        force with what was done (`said`); 400 with the reason when it was refused."""
+        `{"wording"}` (or several): turn lessons on with them, as `lessons on` does; `{"off": true}`: turn them off, as
+        `lessons off` does (#9398). Answers the settings now in force with what was done (`said`); 400 with the reason
+        when it was refused."""
         if self.server.lesson_dir is None:
             return self.send_error(404)
         root = self.drawn.git["root"]
@@ -356,10 +357,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if data is None:
                 return
             asked = {name: data.get(name) for name in ("preset", *insist.FIELDS) if isinstance(data.get(name), str)}
-            if not asked:
+            off = data.get("off") is True
+            if not asked and not off:
                 return self._write_json(400, {"error": "nothing to change was sent"})
             try:
-                said = lessons.choose(root, asked)
+                said = "\n".join(lessons.stop(root)) if off else lessons.choose(root, asked)
             except lessons.Refused as exc:
                 return self._write_json(400, {"error": str(exc)})
             except OSError as exc:

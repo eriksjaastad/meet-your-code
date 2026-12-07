@@ -2397,6 +2397,17 @@ test("mountSettings shows nothing without settings, sends a choice, redraws with
   await click({ "data-action": "set-off", "data-value": "off" });
   assert.deepEqual(sent[2], { off: true }, "Off asks the server to do what `lessons off` does");
   assert.ok(root.innerHTML.includes("Lessons are off in this folder: no lesson opens"));
+  assert.equal(root.innerHTML.includes("refused: post-commit"), false, "a choice that worked clears the old refusal");
+
+  // Off done but for a post-merge hook someone else wrote: the panel shows lessons off and names the hook left.
+  const { root: left, click: clickLeft } = fakeRoot();
+  const refused = { ...sampleSettings({ on: false, preset: null }), error: ".git/hooks/post-merge was not written by Meet Your Code, so it was left alone." };
+  await mountSettings(left, async () => ({ status: 200, ok: true, json: async () => sampleSettings({ preset: "as-it-happens" }) }), async () => refused);
+  await clickLeft({ "data-action": "set-off", "data-value": "off" });
+  assert.ok(left.innerHTML.includes("Lessons are off in this folder: no lesson opens"));
+  assert.ok(left.innerHTML.includes("post-merge was not written by Meet Your Code, so it was left alone."));
+  assert.equal(left.innerHTML.includes("Now: As it happens."), false);
+  assert.ok(renderSettings(sampleSettings({ schedule_problem: "schedule <broken>" })).includes("schedule &lt;broken&gt;"));
 });
 
 test("How lessons reach you is linked beside Am I learning? and from its view, down to the panel; /try/ has neither", () => {

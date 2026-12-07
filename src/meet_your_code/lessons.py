@@ -265,14 +265,18 @@ def describe(values):
 
 def settings(cwd="."):
     """Every setting in force here, whether lessons are on (`on`), the preset they match (None: off, or a custom mix),
-    the reminder waiting in this checkout, why git would not run the hook (`problem`, None when it would), and the
-    daily review's time (`daily`, "HH:MM" or None), which the page names (#9398). The trigger is None while lessons
-    are off."""
+    the reminder waiting in this checkout, why git would not run the hook (`problem`, None when it would), the
+    daily review's time (`daily`, "HH:MM" or None), which the page names (#9398), and why the schedule could not be
+    read (`schedule_problem`, None when it could; the rest still comes back, so the page can still turn lessons off).
+    The trigger is None while lessons are off."""
     git_dir = _common_dir(cwd)
     trigger = _saved_trigger(cwd, git_dir)
     on = trigger in TRIGGERS
     found = {"on": on, "trigger": trigger if on else None, "threshold": saved_threshold(git_dir), **insist.read(git_dir)}
-    found["daily"] = schedule.settings(git_dir)["daily"]
+    try:
+        found["daily"], found["schedule_problem"] = schedule.settings(git_dir)["daily"], None
+    except OSError as exc:
+        found["daily"], found["schedule_problem"] = None, str(exc)
     found["preset"] = insist.preset_of(found) if on else None
     found["reminder"] = insist.waiting(_git(cwd, "rev-parse", "--absolute-git-dir"), git_dir)
     found["problem"] = _hook_problem(cwd, hook_path(cwd, TRIGGERS[trigger])) if on else None

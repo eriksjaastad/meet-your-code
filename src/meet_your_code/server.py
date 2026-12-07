@@ -347,11 +347,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """GET: how lessons reach you here (#9356): lessons.settings. POST `{"preset"}`, `{"insistence"}` or
         `{"wording"}` (or several): turn lessons on with them, as `lessons on` does; `{"off": true}`: turn them off, as
         `lessons off` does (#9398). Answers the settings now in force with what was done (`said`); 400 with the reason
-        when it was refused."""
+        when it was refused, and with the settings now in force too, since Off refuses only after doing the rest."""
         if self.server.lesson_dir is None:
             return self.send_error(404)
         root = self.drawn.git["root"]
-        said = None
+        said = error = None
         if self.command == "POST":
             data = self._read_json()
             if data is None:
@@ -363,14 +363,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             try:
                 said = "\n".join(lessons.stop(root)) if off else lessons.choose(root, asked)
             except lessons.Refused as exc:
-                return self._write_json(400, {"error": str(exc)})
+                error = str(exc)
             except OSError as exc:
                 return self._write_json(500, {"error": f"could not save the settings: {exc}"})
         try:
             found = lessons.settings(root)
         except OSError as exc:
-            return self._write_json(500, {"error": f"could not read the settings: {exc}"})
-        return self._write_json(200, {**found, "said": said, "choices": insist.choices()})
+            return self._write_json(500, {"error": error or f"could not read the settings: {exc}"})
+        found = {**found, "said": said, "choices": insist.choices(found["daily"])}
+        return self._write_json(400, {**found, "error": error}) if error else self._write_json(200, found)
 
     def reminder(self):
         """POST `{"action": "seen"|"later", "from", "to"}`: the lesson tab's reminder was opened or snoozed (#9356),

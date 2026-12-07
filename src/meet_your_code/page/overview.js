@@ -2251,6 +2251,7 @@ export function renderSettings(s, asked = {}) {
         <h3>How insistent</h3><div class="ov-settings-row">${row("set-insistence", "insistence", s.choices.insistence)}</div>
         <h3>The reminder says</h3><div class="ov-settings-row">${row("set-wording", "wording", s.choices.wordings)}</div>
       </details>
+      ${s.schedule_problem ? `<div class="ov-error">${esc(s.schedule_problem)}</div>` : ""}
       ${asked.error ? `<div class="ov-error">${esc(asked.error)}</div>` : ""}
     </section>`;
 }
@@ -2274,11 +2275,9 @@ export async function mountSettings(el, fetchFn = fetch, post = (body) => postJs
     asked = { ...asked, pending: true, error: null };
     draw();
     const reply = await post(field === "off" ? { off: true } : { [field]: target.getAttribute("data-value") });
-    if (reply.error) asked = { ...asked, pending: false, error: reply.error };
-    else {
-      s = reply;
-      asked = { ...asked, pending: false };
-    }
+    // A refusal that comes with the settings (Off, done but for a hook it left, #9398) shows them as they now are.
+    if (reply.choices) s = reply;
+    asked = { ...asked, pending: false, error: reply.error || null };
     draw();
   });
   draw();

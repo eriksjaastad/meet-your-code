@@ -292,13 +292,25 @@ class SettingsServerTest(RepoCase):
         self.assertEqual(self.ask("POST", "/settings", {"off": "yes"})[0], 400, "only true turns lessons off")
         self.assertTrue(self.ask("POST", "/settings", {"preset": "finished-features"})[1]["on"])
 
-    def test_off_on_the_page_says_a_hook_it_left(self):
-        self.ask("POST", "/settings", {"preset": "finished-features"})
+    def test_off_on_the_page_says_a_hook_it_left_with_the_settings_now_off(self):
+        self.ask("POST", "/settings", {"preset": "as-it-happens"})  # the commit trigger: our hook is post-commit
         (self.git_dir / "hooks" / "post-merge").write_text("#!/bin/sh\necho theirs\n")
         status, found = self.ask("POST", "/settings", {"off": True})
-        self.assertEqual(status, 400)
-        self.assertIn("was not written by Meet Your Code, so it was left alone", found["error"])
-        self.assertFalse(self.ask("GET", "/settings.json")[1]["on"])
+        self.assertEqual((status, found["on"], found["preset"]), (400, False, None))
+        self.assertIn("post-merge was not written by Meet Your Code, so it was left alone", found["error"])
+        self.assertIn("choices", found, "the page can draw the panel as it now is")
+        self.assertFalse((self.git_dir / "hooks" / "post-commit").exists())
+
+    def test_study_session_names_the_daily_time_already_set_and_an_unreadable_schedule_still_allows_off(self):
+        schedule.set_review(self.repo, "daily", time="09:00")
+        found = self.ask("GET", "/settings.json")[1]
+        self.assertIn("one review a day, at 09:00", found["choices"]["presets"]["study-session"]["about"])
+        (self.git_dir / "meet-your-code-lessons.schedule").write_text("{broken")
+        status, found = self.ask("GET", "/settings.json")
+        self.assertEqual((status, found["daily"]), (200, None))
+        self.assertIn("lessons off` clears it", found["schedule_problem"])
+        status, found = self.ask("POST", "/settings", {"off": True})
+        self.assertEqual((status, found["schedule_problem"]), (200, None))
 
     def test_a_bad_choice_or_another_site_changes_nothing(self):
         self.assertEqual(self.ask("POST", "/settings", {"preset": "loud"})[0], 400)

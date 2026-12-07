@@ -37,6 +37,7 @@ DEFAULT = "behaviour"
 _TEACHES = {"big": {"big"}, "behaviour": {"big", "behaviour"}, "everything": {"big", "behaviour", "code"}}
 QUIET = "quiet.jsonl"
 MODULE = "<module>"  # the owner of code outside any function
+TOP = "code outside any function"  # how a reason names that code
 
 _DOCS = {".md", ".markdown", ".txt", ".rst", ".adoc"}
 _STYLES = {".css", ".scss", ".sass", ".less"}
@@ -60,6 +61,8 @@ _INPUT = re.compile(r"^(request\.(json|form|args|files|values|get_json|cookies|h
 _ENV = re.compile(r"^(os\.environ|os\.getenv|environ|getenv|process\.env)\b")
 # Marks the chart proves on a function (marks.py): reaching out weighs behaviour.
 _MARK_WEIGHT = {"calls out": "calls out (network or another program)", "model": "calls an AI model"}
+_MARK_PLAIN = {"calls out": "reaches outside the program, over the network or by running another program",
+               "model": "calls an AI model"}
 _NODE_BUILTINS = {
     "assert", "buffer", "child_process", "crypto", "dns", "events", "fs", "http", "https", "net", "os", "path",
     "process", "querystring", "readline", "stream", "timers", "url", "util", "worker_threads", "zlib",
@@ -513,6 +516,19 @@ def _js_route(call):
 # ----- comparing the two sides of one file
 
 
+def _names(names, one, many):
+    """`one name` or `many name, name` for the plain form of a reason; code outside any function is named in words."""
+    fns = [n for n in names if n not in (MODULE, TOP)]
+    said = [f"{one if len(fns) == 1 else many} {', '.join(fns)}"] if fns else []
+    return " and in ".join([*said, *(["the file's top-level code"] if {MODULE, TOP} & set(names) else [])])
+
+
+def _key(dotted):
+    """The setting or field name a read names (`os.getenv[K2]`, `process.env.K2`), or None when it names none."""
+    found = re.search(r"\[([^\]]+)\]$", dotted) or re.fullmatch(r"(?:process\.env|os\.environ)\.(\w+)", dotted)
+    return found.group(1) if found else None
+
+
 def _outside(spec, local):
     """The package an import names when it is from outside the project (not the standard library), else None."""
     if spec.startswith((".", "/", "@/", "~/", "#", "node:")):
@@ -584,26 +600,37 @@ def _compare(path, old, new, local, known, renamed):
     `known(package)` says whether the project imported that package before; `renamed` maps new names to old ones
     for every definition this commit renamed."""
     is_new = old is None
-    found = [("big", f"new part: {path}")] if is_new else []
+    found = [("big", f"new part: {path}", "It is a new file of code.")] if is_new else []
     old = old or _empty()
     renames = _renames(old, new)
     back = lambda name: renames.get(name, name)
     added = [n for n in new["defs"] if n not in old["defs"] and n not in renames]
     removed = [n for n in old["defs"] if n not in new["defs"] and n not in renames.values()]
     if added and not is_new:  # a new file's functions are its new part
-        found.append(("behaviour", f"new function: {', '.join(sorted(added))} in {path}"))
-    for route in sorted(new["routes"] - old["routes"]):
-        found.append(("big", f"new route: {route} in {path}"))
+        found.append(("behaviour", f"new function: {', '.join(sorted(added))} in {path}",
+                      f"It adds {_names(sorted(added), 'a new function', 'new functions')}."))
+    found.extend(("big", f"new route: {route} in {path}", f"It adds a new web address the program answers: {route}.")
+                 for route in sorted(new["routes"] - old["routes"]))
     imported = new["imports"] - old["imports"]
-    for spec in sorted(s for s in imported if _sensitive(s)):  # this file now touches login or payments
-        found.append(("big", f"login or payments code: {spec} in {path}"))
+    found.extend(  # this file now touches login or payments
+        ("big", f"login or payments code: {spec} in {path}", f"It now uses login or payment code ({spec}).")
+        for spec in sorted(s for s in imported if _sensitive(s))
+    )
     fresh = {_outside(spec, local) for spec in imported if not _sensitive(spec)} - {None}
-    for package in sorted(p for p in fresh if not known(p)):  # new to the project, not just to this file
-        found.append(("behaviour", f"new outside package: {package} in {path}"))
+    found.extend(  # new to the project, not just to this file
+        ("behaviour", f"new outside package: {package} in {path}",
+         f"It uses an outside package the project did not use before: {package}.")
+        for package in sorted(p for p in fresh if not known(p))
+    )
     reads = {(what, dotted) for _, what, dotted in new["access"]} - {(what, dotted) for _, what, dotted in old["access"]}
     for what, dotted in sorted(reads):
         words = "takes user input" if what == "input" else "reads a secret or setting from the environment"
-        found.append(("big", f"{path} now {words}: {dotted}"))
+        key = _key(dotted)
+        if what == "input":
+            plain = f"It now reads what a person sends in{f' (the field {key})' if key else ''}."
+        else:
+            plain = f"It now reads the setting {key}." if key else "It now reads a secret or setting from outside the code."
+        found.append(("big", f"{path} now {words}: {dotted}", plain))
     # A function that handles login, secrets or user input, whose code (not its wording) changed or went.
     touched = sorted(
         name for name in new["sensitive"] | old["sensitive"]
@@ -611,15 +638,17 @@ def _compare(path, old, new, local, known, renamed):
         and back(name) in old["defs"]
     )
     if MODULE in new["sensitive"] | old["sensitive"] and old["toplevel"] != new["toplevel"] and not is_new:
-        touched.append("code outside any function")
+        touched.append(TOP)
     if touched:
-        found.append(("big", f"changed code that handles login, secrets or user input: {', '.join(touched)} in {path}"))
+        found.append(("big", f"changed code that handles login, secrets or user input: {', '.join(touched)} in {path}",
+                      f"Login, secrets or user input code changed in {_names(touched, 'the function', 'the functions')}."))
     for mark, words in _MARK_WEIGHT.items():
         if new["marks"][mark] > old["marks"][mark]:
-            found.append(("behaviour", f"{path} now {words}"))
+            found.append(("behaviour", f"{path} now {words}", f"It now {_MARK_PLAIN[mark]}."))
     hosts = {h for h in new["hosts"] - old["hosts"] if h not in _LOCAL_HOSTS}
     if hosts:
-        found.append(("behaviour", f"new outside service: {', '.join(sorted(hosts))} in {path}"))
+        found.append(("behaviour", f"new outside service: {', '.join(sorted(hosts))} in {path}",
+                      f"It now uses a web address it did not use before: {', '.join(sorted(hosts))}."))
     # A failure path is its function, its kind (raise X, except Y, assert ..., throw, catch) and the condition it is
     # under, strings emptied: a new one, or one under a changed condition, is new; a changed message is not.
     pairs = {**{new_name: old_name for (_, new_name), old_name in renamed.items()}, **renames}
@@ -634,23 +663,25 @@ def _compare(path, old, new, local, known, renamed):
         if count > old["fails"][(back(owner), unrenamed(how), unrenamed(guard))]
     })
     if failing:
-        found.append(("behaviour", f"new failure path (raise/throw or except/catch) in {', '.join(failing)} ({path})"))
+        found.append(("behaviour", f"new failure path (raise/throw or except/catch) in {', '.join(failing)} ({path})",
+                      f"It adds a new way to stop with an error, or to catch one, in {_names(failing, 'the function', 'the functions')}."))
     now, before = _between_parts(new, local, renames, renamed), _between_parts(old, local, {}, {})
     if now != before and not is_new:
         moved = sorted({target for _, target in now ^ before})
-        found.append(("behaviour", f"calls between parts changed: {', '.join(moved[:4])} in {path}"))
+        found.append(("behaviour", f"calls between parts changed: {', '.join(moved[:4])} in {path}",
+                      f"It changes which code in other files it uses: {', '.join(moved[:4])}."))
     if found:
         return found
     if old["exact"] == new["exact"]:
-        return [("code", f"comments or formatting only: {path}")]
+        return [("code", f"comments or formatting only: {path}", "Only comments or spacing changed.")]
     if renames:
         pairs = ", ".join(f"{old_name} to {new_name}" for new_name, old_name in sorted(renames.items()))
-        return [("code", f"renamed {pairs} in {path}")]
+        return [("code", f"renamed {pairs} in {path}", f"It renames {pairs}.")]
     if old["shape"] == new["shape"]:
-        return [("code", f"wording only: {path}")]
+        return [("code", f"wording only: {path}", "Only wording changed.")]
     if removed:
-        return [("code", f"removed {', '.join(sorted(removed))} from {path}")]
-    return [("code", f"changed code inside existing functions: {path}")]
+        return [("code", f"removed {', '.join(sorted(removed))} from {path}", f"It removes {', '.join(sorted(removed))}.")]
+    return [("code", f"changed code inside existing functions: {path}", "Code inside functions it already had changed.")]
 
 
 def _manifest(path, text):
@@ -678,16 +709,18 @@ def _compare_manifest(path, old_text, new_text):
     old = _manifest(path, old_text) if old_text is not None else ({}, {})
     new = _manifest(path, new_text) if new_text is not None else None
     if old is None or new is None:
-        return [("", f"config: {path}")]
-    found = []
-    for command in sorted(set(new[1]) - set(old[1])):
-        found.append(("big", f"new command: {command} ({path})"))
-    for command in sorted(c for c in set(new[1]) & set(old[1]) if new[1][c] != old[1][c]):
-        found.append(("behaviour", f"command {command} now runs {new[1][command]} ({path})"))
+        return [("", f"config: {path}", "")]
+    found = [("big", f"new command: {command} ({path})", f"It adds a new command you can run: {command}.")
+             for command in sorted(set(new[1]) - set(old[1]))]
+    found.extend(
+        ("behaviour", f"command {command} now runs {new[1][command]} ({path})", f"The command {command} now runs {new[1][command]}.")
+        for command in sorted(c for c in set(new[1]) & set(old[1]) if new[1][c] != old[1][c])
+    )
     runtime = sorted(name for name, dev in new[0].items() if name not in old[0] and not dev)
     if runtime:
-        found.append(("behaviour", f"new outside package: {', '.join(runtime)} ({path})"))
-    return found or [("", f"config with no new package or command: {path}")]
+        found.append(("behaviour", f"new outside package: {', '.join(runtime)} ({path})",
+                      f"It adds outside packages the program needs: {', '.join(runtime)}."))
+    return found or [("", f"config with no new package or command: {path}", "")]
 
 
 # ----- the verdict
@@ -748,8 +781,9 @@ def _functions(old, new):
 
 def classify(root, start, end):
     """{"weight": "big"|"behaviour"|"code"|"", "reasons": [(weight, why)], "files": {path: {"reasons": [(weight,
-    why)], "functions": [...]}}} for the change start..end. Every reason belongs to one changed file, so a lesson
-    can show, for a file in no charted part, why it was opened and which functions changed (#9399)."""
+    why, plain)], "functions": [...]}}} for the change start..end. Every reason belongs to one changed file, so a
+    lesson can show, for a file in no charted part, why it was opened and which functions changed (#9399). `plain`
+    says the same for a newcomer, without the file's name the lesson already shows beside it (#9400)."""
     root = Path(root)
     for sha in (start, end):
         if not isinstance(sha, str) or not changes.SHA.fullmatch(sha):
@@ -764,9 +798,9 @@ def classify(root, start, end):
         what = kind(path)
         if what in ("python", "javascript"):
             if status.startswith("R100") and kind(old_path) == what:
-                note(path, ("code", f"moved {old_path} to {new_path}"))
+                note(path, ("code", f"moved {old_path} to {new_path}", f"It moved here from {old_path}."))
             elif new_path is None:
-                note(path, ("code", f"removed {old_path}"))
+                note(path, ("code", f"removed {old_path}", "This file was deleted."))
             else:
                 read = _python if what == "python" else _javascript
                 new = read(new_path, _show(root, end, new_path))
@@ -774,7 +808,8 @@ def classify(root, start, end):
                 old_text = _show(root, start, old_path) if old_path and kind(old_path) == what else None
                 old = read(old_path, old_text) if old_text is not None else None
                 if new is None or old_text is not None and old is None:
-                    note(path, ("behaviour", f"the parser could not read {path}, so it is taught"))
+                    note(path, ("behaviour", f"the parser could not read {path}, so it is taught",
+                                "Meet Your Code could not read this file, so it shows the change in case it matters."))
                 else:
                     code.append((path, old, new))
         elif what == "manifest":
@@ -782,11 +817,11 @@ def classify(root, start, end):
             new_text = _show(root, end, new_path) if new_path else None
             note(path, *_compare_manifest(path, old_text, new_text))
         elif what == "page" and old_path is None:
-            note(path, ("big", f"new page: {path}"))
+            note(path, ("big", f"new page: {path}", "It is a new web page."))
         else:
             words = {"test": "tests only", "docs": "docs or wording", "style": "styles", "lock": "lock file",
                      "page": "page wording or markup"}.get(what, "config or other files")
-            note(path, ("", f"{words}: {path}"))
+            note(path, ("", f"{words}: {path}", ""))
     if code:
         local = _local_names(root, end)
 
@@ -807,25 +842,27 @@ def classify(root, start, end):
     # Files without code first, as they were always listed, then the code files.
     compared = [path for path, _, _ in code]
     order = [p for p in files if p not in compared] + compared
-    reasons = [reason for path in order for reason in files[path]["reasons"]]
+    reasons = [(weight, why) for path in order for weight, why, _ in files[path]["reasons"]]
     weights = {weight for weight, _ in reasons}
     top = next((w for w in ("big", "behaviour", "code") if w in weights), "")
     return {"weight": top, "reasons": reasons, "files": files}
 
 
 def uncharted(root, start, end, paths):
-    """[{"file", "functions", "reasons"}] for each of `paths` (changed files the overview puts in no part) that the
-    parser has something to say about: its new or changed functions with their lines, and why the change weighs what
-    it does, in classify's words. A file only tests, docs or styles touched says nothing and is left out."""
+    """[{"file", "functions", "reasons", "plain"}] for each of `paths` (changed files the overview puts in no part)
+    that the parser has something to say about: its new or changed functions with their lines, and why the change
+    weighs what it does, in classify's words (`reasons`) and in plain ones (`plain`, #9400). A file only tests, docs
+    or styles touched says nothing and is left out."""
     if not paths:
         return []
     verdict = classify(root, start, end)
     found = []
     for path in paths:
         facts = verdict["files"].get(path) or {"reasons": [], "functions": []}
-        reasons = [why for weight, why in facts["reasons"] if weight]
-        if reasons or facts["functions"]:
-            found.append({"file": path, "functions": facts["functions"], "reasons": reasons})
+        weighed = [(why, plain) for weight, why, plain in facts["reasons"] if weight]
+        if weighed or facts["functions"]:
+            found.append({"file": path, "functions": facts["functions"], "reasons": [why for why, _ in weighed],
+                          "plain": [plain for _, plain in weighed]})
     return found
 
 

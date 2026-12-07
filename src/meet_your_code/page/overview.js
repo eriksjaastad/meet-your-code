@@ -112,14 +112,21 @@ function byFile(members, boxes) {
   return [...grouped.entries()];
 }
 
-// Render an `.ov-notice` banner listing `items` under `title`, or `""` when `items` is empty.
-function notice(title, items, role = "status") {
+// Render an `.ov-notice` banner: `title` and its count, then `meaning`, one plain line on what it is and whether it
+// matters, with the exact `items` folded under it (#9400), so a newcomer reads the meaning before any list. `""` when
+// `items` is empty.
+function notice(title, meaning, items, role = "status") {
   return items.length
-    ? `<div class="ov-notice" role="${role}"><strong>${esc(title)} (${items.length}):</strong><ul class="ov-detail-list">${items
+    ? `<div class="ov-notice" role="${role}"><strong>${esc(title)} (${items.length}).</strong> <span>${esc(meaning)}</span><details class="ov-notice-list"><summary>Show ${items.length === 1 ? "it" : `all ${items.length}`}</summary><ul class="ov-detail-list">${items
         .map((item) => `<li class="mono">${esc(item)}</li>`)
-        .join("")}</ul></div>`
+        .join("")}</ul></details></div>`
     : "";
 }
+
+// What the chart could not show is about the chart, not a fault found in the code.
+const NOT_A_FAULT = "This is a gap in the chart, not a fault found in your code.";
+const REACHING_NOTHING = `Each of these is a way to run code (a page, command or script), but Meet Your Code found no function of yours that it calls by name, so the chart has nothing to draw here. ${NOT_A_FAULT}`;
+const NOT_PROVEN = `This looks like a page, command or script, but Meet Your Code could not confirm it, so it is not in the chart. ${NOT_A_FAULT}`;
 
 /** Render the project overview header with counts and compact notices for any unread, skipped, or unproven items;
  * with `learnable`, a link to the "Am I learning?" view (#9328) and beside it one down to how lessons reach you
@@ -135,18 +142,18 @@ export function renderHeader(data, learnable = false) {
     plural(list(data?.packages).length, "package", "packages"),
   ];
   const jsError = data?.js_error
-    ? `<div class="ov-notice ov-error" role="alert"><strong>JavaScript / TypeScript was not charted:</strong> ${esc(
+    ? `<div class="ov-notice ov-error" role="alert"><strong>JavaScript / TypeScript was not charted.</strong> <span>The chart and the lessons leave that code out.</span><details class="ov-notice-list"><summary>Why</summary><p class="mono">${esc(
         data.js_error
-      )}</div>`
+      )}</p></details></div>`
     : "";
   const notices = [
     jsError,
-    notice("Files Meet Your Code could not read", list(data?.not_read), "alert"),
+    notice("Files Meet Your Code could not read", "What they do is left out of the chart and the lessons.", list(data?.not_read), "alert"),
     ...found.flatMap((s) => [
-      notice(`${s.label}: entry points that reach no charted function`, list(s.info.entries_reaching_nothing)),
-      notice(`${s.label}: entry points Meet Your Code could not prove`, list(s.info.not_proven)),
+      notice(`${s.label}: ways to run code with nothing to draw`, REACHING_NOTHING, list(s.info.entries_reaching_nothing)),
+      notice(`${s.label}: possible starting points left out`, NOT_PROVEN, list(s.info.not_proven)),
     ]),
-    notice("Skipped", list(data?.skipped)),
+    notice("Folders left out", "Tests, installed packages and build output are not charted, so what is in them is not shown.", list(data?.skipped)),
   ]
     .filter(Boolean)
     .join("");
@@ -211,7 +218,7 @@ export function renderPackages(packages, unreadable = [], read = [], notRead = [
       <h2>${esc(PACKAGES_TITLE)} <span class="ov-count">${items.length}</span></h2>
       ${from}
       ${missedHtml}
-      ${notice("Declared there but not read", list(notRead))}
+      ${notice("Declared there but not read", "These lines point to more packages that Meet Your Code did not follow, so those are not listed.", list(notRead))}
       ${body}
     </aside>
   `;
@@ -1240,19 +1247,22 @@ export function renderChanges(changes, data = {}, teach = undefined, merge = {})
 const HOW_CHANGED = { new: "New function", changed: "Changed function" };
 
 /** The changed files in no part that the parser found something in (#9399): each one's new or changed functions at
- * file:line, and the parser's reasons in its own words. A lesson opened for login code in a file no part owns still
- * teaches it. "" when there are none. */
+ * file:line, then what changed in plain words with the parser's exact words folded under them (#9400). A lesson opened
+ * for login code in a file no part owns still teaches it. "" when there are none. */
 export function renderUncharted(uncharted, unplaced = false) {
   const items = list(uncharted).filter((u) => typeof u?.file === "string");
   if (!items.length) return "";
   const item = (u) => {
     const fns = list(u.functions).filter((f) => typeof f?.name === "string");
     const reasons = strings(u.reasons);
+    const plain = strings(u.plain).filter(Boolean);
     const where = (f) => (Number.isInteger(f.line) ? `${u.file}:${f.line}` : u.file);
+    // The plain reasons first; the parser's exact words fold under them (#9400).
     return `<div class="ov-uncharted">
       <p class="mono ov-path">${esc(u.file)}</p>
       ${fns.length ? `<ul class="ov-changes-files">${fns.map((f) => `<li>${esc(HOW_CHANGED[f.how] || "Function")} <span class="mono">${esc(f.name)}</span> at <span class="mono">${esc(where(f))}</span></li>`).join("")}</ul>` : ""}
-      ${reasons.length ? `<p class="ov-card-meta">What the parser found:</p><ul class="ov-changes-files">${reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}
+      ${plain.length ? `<p class="ov-card-meta">What changed:</p><ul class="ov-changes-files">${plain.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}
+      ${reasons.length ? `<details class="ov-notice-list"><summary>Exact details</summary><ul class="ov-changes-files">${reasons.map((r) => `<li class="mono">${esc(r)}</li>`).join("")}</ul></details>` : ""}
     </div>`;
   };
   const title = unplaced ? "What it changed, file by file" : "What it changed outside the charted parts";

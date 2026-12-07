@@ -420,6 +420,24 @@ class UnchartedTest(WorthCase):
         self.assertIn("new function: signIn in lib/auth.ts", shown["reasons"])
         self.assertIn("lib/auth.ts now reads a secret or setting from the environment: process.env.ALLOWED_EMAIL_DOMAIN",
                       shown["reasons"])
+        self.assertIn("changed code that handles login, secrets or user input: code outside any function in lib/auth.ts",
+                      shown["reasons"])
+        # The same reasons in plain words (#9400): one each, in order, and none says "outside any function" right
+        # after naming the new function signIn; the top-level code that holds it is named instead, in one sentence,
+        # and a setting is named by its key, not in code notation.
+        self.assertEqual(len(shown["plain"]), len(shown["reasons"]))
+        self.assertEqual(shown["plain"][:2], ["It adds a new function signIn.", "It now reads the setting ALLOWED_EMAIL_DOMAIN."])
+        self.assertIn("Login, secrets or user input code changed in the file's top-level code.", shown["plain"])
+        self.assertFalse([p for p in shown["plain"] if "outside any function" in p or "parser" in p])
+
+    def test_a_plain_reason_names_a_key_and_each_place_in_one_sentence(self):
+        self.assertEqual(worth._key("os.environ.get[K2]"), "K2")
+        self.assertEqual(worth._key("process.env.API_TOKEN"), "API_TOKEN")
+        self.assertIsNone(worth._key("os.environ"))
+        self.assertIsNone(worth._key("input()"))
+        self.assertEqual(worth._names(["login", worth.TOP], "the function", "the functions"),
+                         "the function login and in the file's top-level code")
+        self.assertEqual(worth._names([worth.MODULE], "the function", "the functions"), "the file's top-level code")
 
     def test_every_lesson_the_hook_opens_has_something_to_show(self):
         """The hook and the page agree: each teaching reason belongs to a changed file, so a change that teaches
@@ -437,6 +455,11 @@ class UnchartedTest(WorthCase):
                 shown = worth.uncharted(self.root, self.base, end, list(files))
                 self.assertEqual([s["file"] for s in shown], list(files))
                 self.assertTrue(all(s["reasons"] for s in shown))
+                for s in shown:  # every teaching reason has its plain form, free of the parser's words (#9400)
+                    self.assertEqual(len(s["plain"]), len(s["reasons"]))
+                    for line in s["plain"]:
+                        self.assertTrue(line, s["reasons"])
+                        self.assertNotRegex(line, r"parser|entry point|charted|raise|except|<module>|\.py|\.toml|\[", s)
                 for f in (f for s in shown for f in s["functions"]):
                     self.assertIsInstance(f["line"], int)
                 git(self.root, "reset", "-q", "--hard", self.base)

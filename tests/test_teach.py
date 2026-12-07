@@ -282,6 +282,28 @@ class TeachTest(unittest.TestCase):
             self.assertEqual(by_id["libraries"]["counts"]["runtime"], 1)
             self.assertEqual(by_id["libraries"]["counts"]["dev"], 1)
 
+    def test_an_absence_is_never_claimed_without_the_caveat_when_a_way_to_run_code_was_not_followed(self):
+        """The #9400 review repro, Rosa's login file: a NextAuth route whose secret read and fetch sit in no function
+        of the project draws no box, so "found no ... in the code it read" needs the caveat beside it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "app")
+            write_files(root, {
+                "package.json": '{"name": "app", "dependencies": {"next": "14", "next-auth": "4"}}',
+                "pages/index.tsx": "export default function Home() {\n  return <p>Hi</p>\n}\n",
+                "pages/api/auth/[...nextauth].ts": (
+                    'import NextAuth from "next-auth"\nimport Credentials from "next-auth/providers/credentials"\n'
+                    "export default NextAuth({\n  secret: process.env.NEXTAUTH_SECRET,\n"
+                    '  providers: [Credentials({ async authorize() { await fetch("https://api.example.com/login") } })],\n'
+                    "})\n"
+                ),
+            })
+            packet = build(root)
+        self.assertIn("Meet Your Code could not follow 1 way to run code", packet["unread"])
+        absences = [q["vibe_summary"] for q in packet["questions"] if " found no " in q["vibe_summary"]]
+        self.assertTrue(absences, "the repro makes the secrets and network answers claim an absence")
+        for summary in absences:
+            self.assertIn(packet["unread"].strip(), summary)
+
     def test_an_absence_is_only_claimed_for_what_was_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp, "app")
@@ -292,11 +314,45 @@ class TeachTest(unittest.TestCase):
         self.assertTrue(packet["problems"])
         for qid in ("secrets", "network_failures", "architecture"):
             summary = questions[qid]["vibe_summary"]
-            self.assertIn("could not be read", summary, qid)
-            self.assertIn("Meet Your Code lists what it skipped", summary, qid)
-            self.assertNotIn("problems list", summary, qid)  # the page has no list by that name
+            # It names the file and what the lesson may miss (#9400).
+            self.assertIn("Meet Your Code could not read broken.py, so this may miss what it does.", summary, qid)
+            self.assertNotIn("Some of the project", summary, qid)
             self.assertNotIn("runs locally", summary, qid)
             self.assertNotIn("Every charted function", summary, qid)
+
+    def test_the_caveat_says_what_was_missed_and_never_that_a_read_file_was_not(self):
+        """Rosa on taxonomy (#9400): one page with no function of its own read as "some project code could not be
+        read" in every lesson, DELETE included. A way in the chart could not place hides no read code from a lesson,
+        so it adds no caveat; what was not read is named, with where the page lists it all."""
+        def payload(**over):
+            base = {"not_read": [], "packages_unreadable": [], "js_error": None, "skipped": [],
+                    "components": None, "js_components": None}
+            return {**base, **over}
+
+        self.assertEqual(teach.missed(payload()), "")
+        ways = teach.missed(payload(
+            js_components={"entries_reaching_nothing": ["web page pages/api/auth/[...nextauth].ts"]},
+            components={"not_proven": ["a", "b"]}))
+        self.assertEqual(ways, " Meet Your Code could not follow 1 way to run code (listed at the top of the page), so "
+                               "this may miss what it does. Meet Your Code could not confirm 2 ways to run code (listed "
+                               "at the top of the page), so this may miss what they do.")
+        self.assertNotIn("could not read", ways)
+        self.assertNotIn("starting point", ways)
+        files = [f"f{i}.py: tree-sitter could not read it all" for i in range(5)]
+        self.assertEqual(teach.missed(payload(not_read=files)),
+                         " Meet Your Code could not read f0.py, f1.py, f2.py and 2 more (all listed at the top of the "
+                         "page), so this may miss what they do.")
+        self.assertEqual(teach.missed(payload(not_read=files[:3], packages_unreadable=["package.json"])),
+                         " Meet Your Code could not read f0.py, f1.py, f2.py and 1 more (all listed at the top of the "
+                         'page and under "Packages this project declares"), so this may miss what they do.')
+        self.assertIn(f"PACKAGES_TITLE = {teach.PACKAGES_PANEL};",
+                      (Path(teach.__file__).parent / "page/overview.js").read_text(), "the panel's real title")
+        both = teach.missed(payload(js_error="no parser", skipped=["build"]))
+        self.assertEqual(both, " It left out the JavaScript / TypeScript code, so this may miss what that code does."
+                               " It did not look inside the folders build.")
+        packet = teach.from_overview({**payload(not_read=["x.py"]), "project": "p", "packages": [], "files": [], "boxes": {},
+                                      "packages_not_read": []})
+        self.assertEqual(packet["unread"], " Meet Your Code could not read x.py, so this may miss what it does.")
 
     def test_reachability_is_not_claimed_when_nothing_was_proven_to_run(self):
         from meet_your_code.teach import from_overview

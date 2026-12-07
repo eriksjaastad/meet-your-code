@@ -204,13 +204,6 @@ def _plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
 
 
-def _unread_hint(packet: dict, question: dict) -> str:
-    """Short caveat when part of the project was skipped or unread, matching `teach.py`."""
-    if packet.get("problems") or "could not be read" in (question.get("vibe_summary") or ""):
-        return " Some of the project could not be read, so check the skipped list too."
-    return ""
-
-
 def _env_phrase(item: dict) -> str:
     """Describe the proven environment operation on `item` without claiming where any value came from."""
     how, key = item.get("how", "read"), item.get("env_name")
@@ -260,7 +253,7 @@ def _question_box_ids(packet: dict, question: dict) -> list[str]:
 def _deterministic_steps(packet: dict, question: dict) -> str:
     """Numbered plain-English steps built from `question`'s parsed facts without repeating `vibe_summary`."""
     qid, c, items = question["id"], question.get("counts") or {}, question.get("items") or []
-    unread = _unread_hint(packet, question)
+    unread = (packet.get("unread") or "")
     if qid == "secrets":
         if not items:
             return f"Step 1: Scan parsed functions for recognized os.environ, os.getenv, process.env, and Deno.env accesses. Step 2: 0 recognized environment accesses were matched in the code read.{unread} Step 3: Dynamic wrappers or plain strings in code are not ruled out by this count."
@@ -290,7 +283,7 @@ def _deterministic_steps(packet: dict, question: dict) -> str:
 
 def _deterministic_story(packet: dict, question: dict) -> str:
     """Short narrative angle grounded strictly in `question`'s parsed facts (never inventing cross-box paths)."""
-    qid, items, unread = question["id"], question.get("items") or [], _unread_hint(packet, question)
+    qid, items, unread = question["id"], question.get("items") or [], (packet.get("unread") or "")
     if qid == "secrets":
         if not items:
             return f"Across the functions Meet Your Code parsed, 0 lines matched a recognized environment access; dynamic property lookups or values passed in other ways are not ruled out.{unread}"
@@ -337,7 +330,7 @@ def _deterministic_story(packet: dict, question: dict) -> str:
 def _deterministic_example(packet: dict, question: dict) -> str:
     """Zoom in on one concrete parsed example from `question`."""
     qid, items = question["id"], question.get("items") or []
-    total, unread = len(packet.get("box_ids") or []), _unread_hint(packet, question)
+    total, unread = len(packet.get("box_ids") or []), (packet.get("unread") or "")
     if qid == "secrets":
         if items:
             f0 = items[0]
@@ -662,7 +655,7 @@ def _not_in_code(packet: dict, question: dict, student_text: str) -> list[dict]:
     The keys or addresses that were found are named in the text; their lines are on the facts.
     """
     qid, items = question["id"], question.get("items") or []
-    unread = _unread_hint(packet, question)
+    unread = (packet.get("unread") or "")
     out = []
     if qid == "secrets":
         keys = question.get("named_keys") or []

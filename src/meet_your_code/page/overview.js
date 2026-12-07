@@ -125,7 +125,7 @@ function notice(title, meaning, items, role = "status") {
 
 // What the chart could not show is about the chart, not a fault found in the code.
 const NOT_A_FAULT = "This is a gap in the chart, not a fault found in your code.";
-const REACHING_NOTHING = `Your program starts here (a page, command or script), but Meet Your Code found none of your functions that it runs, so the chart has nothing to draw. ${NOT_A_FAULT}`;
+const REACHING_NOTHING = `Each of these is a way to run code (a page, command or script), but Meet Your Code found no function of yours that it calls by name, so the chart has nothing to draw here. ${NOT_A_FAULT}`;
 const NOT_PROVEN = `This looks like a page, command or script, but Meet Your Code could not confirm it, so it is not in the chart. ${NOT_A_FAULT}`;
 
 /** Render the project overview header with counts and compact notices for any unread, skipped, or unproven items;
@@ -150,7 +150,7 @@ export function renderHeader(data, learnable = false) {
     jsError,
     notice("Files Meet Your Code could not read", "What they do is left out of the chart and the lessons.", list(data?.not_read), "alert"),
     ...found.flatMap((s) => [
-      notice(`${s.label}: starting points with nothing to show`, REACHING_NOTHING, list(s.info.entries_reaching_nothing)),
+      notice(`${s.label}: ways to run code with nothing to draw`, REACHING_NOTHING, list(s.info.entries_reaching_nothing)),
       notice(`${s.label}: possible starting points left out`, NOT_PROVEN, list(s.info.not_proven)),
     ]),
     notice("Folders left out", "Tests, installed packages and build output are not charted, so what is in them is not shown.", list(data?.skipped)),

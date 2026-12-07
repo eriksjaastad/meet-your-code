@@ -773,7 +773,7 @@ test("a teach-worthy change in no part shows its functions at file:line and the 
     file: "lib/auth.ts",
     functions: [{ name: "signIn", line: 73, how: "new" }],
     reasons: ["new function: signIn in lib/auth.ts", "lib/auth.ts now reads a secret or setting from the environment: process.env.ALLOWED_EMAIL_DOMAIN"],
-    plain: ["It adds a new function signIn.", "It now reads a secret or setting from outside the code (process.env.ALLOWED_EMAIL_DOMAIN)."],
+    plain: ["It adds a new function signIn.", "It now reads the setting ALLOWED_EMAIL_DOMAIN."],
   }];
   const html = renderChanges({ drawn: "match", commits: ["feat: restrict sign-in"], parts: [], outside: ["lib/auth.ts", "README.md"], deleted: [], uncharted });
   assert.ok(html.includes("It changed no charted part of your program, only the files below."));
@@ -1541,7 +1541,7 @@ test("what was not read is shown: unparsed files, a JavaScript reader failure, u
   data.components.entries_reaching_nothing = ["python setup.py"];
   data.components.not_proven = ["app.get route in web.py: an app or router made in this file"];
   const diag = renderOverview(data);
-  assert.ok(diag.includes("Python: starting points with nothing to show (1)."));
+  assert.ok(diag.includes("Python: ways to run code with nothing to draw (1)."));
   assert.ok(diag.includes("python setup.py"));
   assert.ok(diag.includes("Python: possible starting points left out (1)."));
   const clean = renderHeader({ ...samplePythonData(), skipped: [] });
@@ -1554,8 +1554,8 @@ test("each first-screen notice says what it is and whether it matters, with the 
   taxonomy.js_components = { ...taxonomy.js_components, entries_reaching_nothing: ["web page pages/api/auth/[...nextauth].ts"], not_proven: [] };
   const rosa = renderHeader(taxonomy);
   assert.ok(rosa.includes(
-    '<strong>JavaScript / TypeScript: starting points with nothing to show (1).</strong> <span>Your program starts here (a page, command or script), ' +
-      "but Meet Your Code found none of your functions that it runs, so the chart has nothing to draw. " +
+    '<strong>JavaScript / TypeScript: ways to run code with nothing to draw (1).</strong> <span>Each of these is a way to run code (a page, command or script), ' +
+      "but Meet Your Code found no function of yours that it calls by name, so the chart has nothing to draw here. " +
       'This is a gap in the chart, not a fault found in your code.</span><details class="ov-notice-list"><summary>Show it</summary>' +
       '<ul class="ov-detail-list"><li class="mono">web page pages/api/auth/[...nextauth].ts</li></ul></details>'
   ), rosa);
@@ -2126,7 +2126,7 @@ test("a login change in no part still teaches its function and why", { timeout: 
     const text = await shown.innerText();
     assert.match(text, /New function signIn at lib\/auth\.ts:5/);
     // #9400: the plain words show; the parser's exact words wait in a closed fold until asked for.
-    assert.match(text, /It now reads a secret or setting from outside the code \(process\.env\.ALLOWED_EMAIL_DOMAIN\)\./);
+    assert.match(text, /It now reads the setting ALLOWED_EMAIL_DOMAIN\./);
     assert.doesNotMatch(text, /from the environment: process\.env/);
     await shown.locator("summary", { hasText: "Exact details" }).click();
     assert.match(await shown.innerText(), /lib\/auth\.ts now reads a secret or setting from the environment: process\.env\.ALLOWED_EMAIL_DOMAIN/);

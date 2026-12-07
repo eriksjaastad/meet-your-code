@@ -37,6 +37,7 @@ DEFAULT = "behaviour"
 _TEACHES = {"big": {"big"}, "behaviour": {"big", "behaviour"}, "everything": {"big", "behaviour", "code"}}
 QUIET = "quiet.jsonl"
 MODULE = "<module>"  # the owner of code outside any function
+TOP = "code outside any function"  # how a reason names that code
 
 _DOCS = {".md", ".markdown", ".txt", ".rst", ".adoc"}
 _STYLES = {".css", ".scss", ".sass", ".less"}
@@ -517,9 +518,15 @@ def _js_route(call):
 
 def _names(names, one, many):
     """`one name` or `many name, name` for the plain form of a reason; code outside any function is named in words."""
-    fns = [n for n in names if n != MODULE]
+    fns = [n for n in names if n not in (MODULE, TOP)]
     said = [f"{one if len(fns) == 1 else many} {', '.join(fns)}"] if fns else []
-    return " and ".join([*said, *(["the file's own setup code"] if MODULE in names else [])])
+    return " and in ".join([*said, *(["the file's top-level code"] if {MODULE, TOP} & set(names) else [])])
+
+
+def _key(dotted):
+    """The setting or field name a read names (`os.getenv[K2]`, `process.env.K2`), or None when it names none."""
+    found = re.search(r"\[([^\]]+)\]$", dotted) or re.fullmatch(r"(?:process\.env|os\.environ)\.(\w+)", dotted)
+    return found.group(1) if found else None
 
 
 def _outside(spec, local):
@@ -618,8 +625,12 @@ def _compare(path, old, new, local, known, renamed):
     reads = {(what, dotted) for _, what, dotted in new["access"]} - {(what, dotted) for _, what, dotted in old["access"]}
     for what, dotted in sorted(reads):
         words = "takes user input" if what == "input" else "reads a secret or setting from the environment"
-        plain = "what a person sends in" if what == "input" else "a secret or setting from outside the code"
-        found.append(("big", f"{path} now {words}: {dotted}", f"It now reads {plain} ({dotted})."))
+        key = _key(dotted)
+        if what == "input":
+            plain = f"It now reads what a person sends in{f' (the field {key})' if key else ''}."
+        else:
+            plain = f"It now reads the setting {key}." if key else "It now reads a secret or setting from outside the code."
+        found.append(("big", f"{path} now {words}: {dotted}", plain))
     # A function that handles login, secrets or user input, whose code (not its wording) changed or went.
     touched = sorted(
         name for name in new["sensitive"] | old["sensitive"]
@@ -627,16 +638,10 @@ def _compare(path, old, new, local, known, renamed):
         and back(name) in old["defs"]
     )
     if MODULE in new["sensitive"] | old["sensitive"] and old["toplevel"] != new["toplevel"] and not is_new:
-        touched.append("code outside any function")
+        touched.append(TOP)
     if touched:
-        named = [n for n in touched if n != "code outside any function"]
-        plain = [f"Code that handles login, secrets or user input changed in {_names(named, 'the function', 'the functions')}."] if named else []
-        if len(named) < len(touched):  # the file-level statement changed; a function written inside it changes it too
-            plain.append("Code that handles login, secrets or user input changed in the file's own setup, the code "
-                         "written straight in the file rather than in a function of its own. A function written "
-                         "inside that setup, such as one in a settings object, counts as part of it.")
         found.append(("big", f"changed code that handles login, secrets or user input: {', '.join(touched)} in {path}",
-                      " ".join(plain)))
+                      f"Login, secrets or user input code changed in {_names(touched, 'the function', 'the functions')}."))
     for mark, words in _MARK_WEIGHT.items():
         if new["marks"][mark] > old["marks"][mark]:
             found.append(("behaviour", f"{path} now {words}", f"It now {_MARK_PLAIN[mark]}."))

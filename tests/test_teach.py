@@ -300,26 +300,29 @@ class TeachTest(unittest.TestCase):
 
     def test_the_caveat_says_what_was_missed_and_never_that_a_read_file_was_not(self):
         """Rosa on taxonomy (#9400): one page with no function of its own read as "some project code could not be
-        read" in every lesson. Each kind of gap now says what it is; many files fold to a count."""
+        read" in every lesson, DELETE included. A way in the chart could not place hides no read code from a lesson,
+        so it adds no caveat; what was not read is named, with where the page lists it all."""
         def payload(**over):
             base = {"not_read": [], "packages_unreadable": [], "js_error": None, "skipped": [],
                     "components": None, "js_components": None}
             return {**base, **over}
 
         self.assertEqual(teach.missed(payload()), "")
-        one_start = teach.missed(payload(js_components={"entries_reaching_nothing": ["web page pages/api/auth/[...nextauth].ts"]}))
-        self.assertEqual(one_start, " It could not follow 1 starting point of your program (listed at the top of the "
-                                    "page), so this may miss code it runs.")
-        self.assertNotIn("could not read", one_start)
+        self.assertEqual(teach.missed(payload(
+            js_components={"entries_reaching_nothing": ["web page pages/api/auth/[...nextauth].ts"]},
+            components={"not_proven": ["@translate().command on init() in app/cli.py"]})), "")
         files = [f"f{i}.py: tree-sitter could not read it all" for i in range(5)]
         self.assertEqual(teach.missed(payload(not_read=files)),
                          " Meet Your Code could not read f0.py, f1.py, f2.py and 2 more (all listed at the top of the "
                          "page), so this may miss what they do.")
-        both = teach.missed(payload(js_error="no parser", skipped=["build"],
-                                    components={"not_proven": ["a", "b"], "entries_reaching_nothing": []}))
+        self.assertEqual(teach.missed(payload(not_read=files[:3], packages_unreadable=["package.json"])),
+                         " Meet Your Code could not read f0.py, f1.py, f2.py and 1 more (all listed at the top of the "
+                         'page and under "Packages this project declares"), so this may miss what they do.')
+        self.assertIn(f"PACKAGES_TITLE = {teach.PACKAGES_PANEL};",
+                      (Path(teach.__file__).parent / "page/overview.js").read_text(), "the panel's real title")
+        both = teach.missed(payload(js_error="no parser", skipped=["build"]))
         self.assertEqual(both, " It left out the JavaScript / TypeScript code, so this may miss what that code does."
-                               " It could not follow 2 starting points of your program (listed at the top of the page),"
-                               " so this may miss code they run. It did not look inside the folders build.")
+                               " It did not look inside the folders build.")
         packet = teach.from_overview({**payload(not_read=["x.py"]), "project": "p", "packages": [], "files": [], "boxes": {},
                                       "packages_not_read": []})
         self.assertEqual(packet["unread"], " Meet Your Code could not read x.py, so this may miss what it does.")

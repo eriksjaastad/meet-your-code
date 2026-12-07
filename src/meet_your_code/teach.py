@@ -1484,36 +1484,33 @@ def _safe_problems(payload: dict) -> list[str]:
     return []
 
 
-def _some(names: list[str]) -> str:
-    """Up to three `names`, then how many more, in a sentence."""
+PACKAGES_PANEL = '"Packages this project declares"'  # the panel's title, PACKAGES_TITLE in page/overview.js
+
+
+def _some(names: list[str], where: str) -> str:
+    """Up to three `names`, then how many more and `where` the page lists them all, in a sentence."""
     shown = ", ".join(names[:3])
-    return shown if len(names) <= 3 else f"{shown} and {len(names) - 3} more (all listed at the top of the page)"
+    return shown if len(names) <= 3 else f"{shown} and {len(names) - 3} more (all listed {where})"
 
 
 def missed(payload: dict) -> str:
     """What every lesson may miss, in plain words, or "" when the whole project was read (#9400). An absence
     ("no network calls") is only as good as what was read, so each lesson ends with this; it names what was not
-    read and what that means for the lesson, never more than the overview found."""
-    files = [str(item).split(": ", 1)[0] for item in payload.get("not_read") or []]
-    files += list(payload.get("packages_unreadable") or [])
-    starts = sum(
-        len((payload.get(key) or {}).get(field) or [])
-        for key in ("components", "js_components")
-        for field in ("entries_reaching_nothing", "not_proven")
-    )
+    read and what that means for the lesson, never more than the overview found. Ways in the chart could not
+    place (`not_proven`, `entries_reaching_nothing`) are left out: their files were read, so every lesson's facts
+    still cover their code, and the architecture lesson says what was left unproven."""
+    code = [str(item).split(": ", 1)[0] for item in payload.get("not_read") or []]
+    manifests = list(payload.get("packages_unreadable") or [])
+    places = [p for p, names in (("at the top of the page", code), (f"under {PACKAGES_PANEL}", manifests)) if names]
+    files = code + manifests
     said = []
     if files:
         what = "it does" if len(files) == 1 else "they do"
-        said.append(f"Meet Your Code could not read {_some(files)}, so this may miss what {what}.")
+        said.append(f"Meet Your Code could not read {_some(files, ' and '.join(places))}, so this may miss what {what}.")
     if payload.get("js_error"):
         said.append("It left out the JavaScript / TypeScript code, so this may miss what that code does.")
-    if starts:
-        said.append(
-            f"It could not follow {starts} starting {'point' if starts == 1 else 'points'} of your program (listed at "
-            f"the top of the page), so this may miss code {'it runs' if starts == 1 else 'they run'}."
-        )
     if payload.get("skipped"):
-        said.append(f"It did not look inside the folders {_some(list(payload['skipped']))}.")
+        said.append(f"It did not look inside the folders {_some(list(payload['skipped']), 'at the top of the page')}.")
     return " " + " ".join(said) if said else ""
 
 

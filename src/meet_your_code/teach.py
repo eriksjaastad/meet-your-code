@@ -1496,9 +1496,13 @@ def _some(names: list[str], where: str) -> str:
 def missed(payload: dict) -> str:
     """What every lesson may miss, in plain words, or "" when the whole project was read (#9400). An absence
     ("no network calls") is only as good as what was read, so each lesson ends with this; it names what was not
-    read and what that means for the lesson, never more than the overview found. Ways in the chart could not
-    place (`not_proven`, `entries_reaching_nothing`) are left out: their files were read, so every lesson's facts
-    still cover their code, and the architecture lesson says what was left unproven."""
+    read and what that means for the lesson, never more than the overview found. A way to run code that reaches
+    no function of the project (`entries_reaching_nothing`) holds its code outside any function, where no box
+    counts it, so an absence ("no secrets read") may be false for it; an unconfirmed one (`not_proven`) may run
+    code no part shows. Both are named by count, never as unread."""
+    def count(field):
+        return sum(len((payload.get(key) or {}).get(field) or []) for key in ("components", "js_components"))
+
     code = [str(item).split(": ", 1)[0] for item in payload.get("not_read") or []]
     manifests = list(payload.get("packages_unreadable") or [])
     places = [p for p, names in (("at the top of the page", code), (f"under {PACKAGES_PANEL}", manifests)) if names]
@@ -1509,6 +1513,12 @@ def missed(payload: dict) -> str:
         said.append(f"Meet Your Code could not read {_some(files, ' and '.join(places))}, so this may miss what {what}.")
     if payload.get("js_error"):
         said.append("It left out the JavaScript / TypeScript code, so this may miss what that code does.")
+    for n, what in ((count("entries_reaching_nothing"), "could not follow"),
+                    (count("not_proven"), "could not confirm")):
+        if n:
+            ways = "1 way" if n == 1 else f"{n} ways"
+            said.append(f"Meet Your Code {what} {ways} to run code (listed at the top of the page), so this may miss "
+                        f"what {'it does' if n == 1 else 'they do'}.")
     if payload.get("skipped"):
         said.append(f"It did not look inside the folders {_some(list(payload['skipped']), 'at the top of the page')}.")
     return " " + " ".join(said) if said else ""

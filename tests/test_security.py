@@ -208,6 +208,21 @@ class SecurityTest(unittest.TestCase):
         self.assertEqual(proved["fact"]["timeout"], "absent")
         self.assertIn("No timeout is passed.", proved["expert"])
 
+    def test_a_fact_carries_the_seconds_only_when_this_file_proves_them(self):
+        def seconds(setup, arg):
+            source = f"import requests\n{setup}def go(url):\n    requests.get(url, timeout={arg})\n"
+            return _notes(source, "go()")[0]["fact"].get("seconds")
+
+        self.assertEqual(seconds("", "2.5"), 2.5)
+        self.assertEqual(seconds("T = 10.0\n", "T"), 10.0)
+        self.assertEqual(seconds("class C:\n    T = 7\n", "C.T"), 7)
+        self.assertIsNone(seconds("T = 10\nT += 5\n", "T"))
+        self.assertIsNone(seconds("T, U = 1, 2\n", "T"))
+        self.assertIsNone(seconds("T = 10\ndef bump():\n    global T\n", "T"))
+        self.assertIsNone(seconds("", "-1"))
+        self.assertIsNone(seconds("", "True"))
+        self.assertIsNone(seconds("class C:\n    T = 7\nsetattr(C, 'T', 1)\n", "C.T"))
+
     def test_a_network_sentence_says_outside_only_when_data_leaves_the_machine(self):
         local = _notes("import requests\ndef go():\n    requests.get('http://localhost/health')\n", "go()")[0]
         self.assertIn("network request", local["plain"])

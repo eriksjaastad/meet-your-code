@@ -95,7 +95,6 @@ def _serve_overview(project_dir, port, open_it=False):
 
 
 DEFAULT_PLAN = Path("meet-your-code/plan.json")
-OLD_DEFAULT_PLAN = Path("asbuilt/plan.json")  # the default before the rename, still read when it is the only one
 
 
 def main(argv=None):
@@ -119,8 +118,6 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8765, help="default %(default)s")
     parser.add_argument("--open", action="store_true", help="also open the page in your browser")
     args = parser.parse_args(argv)
-    if args.plan == DEFAULT_PLAN and not DEFAULT_PLAN.exists() and OLD_DEFAULT_PLAN.exists():
-        args.plan = OLD_DEFAULT_PLAN  # a plan saved before the rename (D-029)
     if args.plan.is_dir():
         return _serve_overview(args.plan, args.port, args.open)
     # The page is drawn from the snapshot the watch settled on, never from a reread.

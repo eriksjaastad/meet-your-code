@@ -169,16 +169,3 @@ class ClaudeChoiceTest(unittest.TestCase):
             os.environ.pop("OPENROUTER_API_KEY", None)
             with mock.patch.object(c.ClaudeCLI, "__call__", program), mock.patch.object(c.OpenRouter, "__call__", paid):
                 self.assertEqual(ask("hello"), "hello!")
-
-
-class OptInNameTest(unittest.TestCase):
-    """The setting that turns on a model was ASBUILT_MODEL before the rename; that name still works (D-029)."""
-
-    def test_the_new_name_wins_and_the_old_one_is_read_when_it_is_unset(self):
-        from meet_your_code.connections import opted_in
-
-        with mock.patch.dict(os.environ, {"ASBUILT_MODEL": "claude"}, clear=False):
-            os.environ.pop("MEET_YOUR_CODE_MODEL", None)
-            self.assertEqual(opted_in(), "claude")
-            with mock.patch.dict(os.environ, {"MEET_YOUR_CODE_MODEL": ""}):
-                self.assertEqual(opted_in(), "")  # set but empty: no model, whatever the old name says

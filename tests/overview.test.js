@@ -1704,7 +1704,6 @@ test("meet-your-code DIR shows the questions you'll be asked, and one lights its
   writeFileSync(join(dir, "run.py"), 'import os\n\ndef main():\n    return os.environ.get("API_KEY")\n\nif __name__ == "__main__":\n    main()\n');
   const offline = { ...process.env };
   delete offline.MEET_YOUR_CODE_MODEL; // the default: no model is ever called
-  delete offline.ASBUILT_MODEL;
   const run = spawn("uv", ["run", "-q", "meet-your-code", dir, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"], signal: t.signal, env: offline });
   let err = "";
   run.stderr.on("data", (part) => (err += part));
@@ -1774,7 +1773,6 @@ test("meet-your-code DIR opens a lesson for a component, offline, at phone and l
   );
   const offline = { ...process.env };
   delete offline.MEET_YOUR_CODE_MODEL; // the default: no model is ever called
-  delete offline.ASBUILT_MODEL;
   const run = spawn("uv", ["run", "-q", "meet-your-code", dir, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"], signal: t.signal, env: offline });
   let err = "";
   run.stderr.on("data", (part) => (err += part));
@@ -1841,7 +1839,6 @@ test("meet-your-code DIR shows how two components work together, offline, at pho
   writeFileSync(join(dir, "c.py"), 'def alone():\n    return 1\n\nif __name__ == "__main__":\n    alone()\n');
   const offline = { ...process.env };
   delete offline.MEET_YOUR_CODE_MODEL; // the default: no model is ever called
-  delete offline.ASBUILT_MODEL;
   const run = spawn("uv", ["run", "-q", "meet-your-code", dir, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"], signal: t.signal, env: offline });
   let err = "";
   run.stderr.on("data", (part) => (err += part));
@@ -1933,7 +1930,6 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
   const to = commit("feat: Return three from a");
   const offline = { ...process.env };
   delete offline.MEET_YOUR_CODE_MODEL;
-  delete offline.ASBUILT_MODEL;
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
   offline.MEET_YOUR_CODE_HOME = home; // the learning log goes here, never the real one (#9327)
   const run = spawn("uv", ["run", "-q", "meet-your-code", dir, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"], signal: t.signal, env: offline });
@@ -2022,7 +2018,6 @@ test("a second change teaches only the new part, after a server restart", { time
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
-  delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
   const commit = (message) => (git("add", "-A"), git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message), git("rev-parse", "HEAD"));
   const source = (name, n) => `def ${name}():\n    return ${n}\n\nif __name__ == "__main__":\n    ${name}()\n`;
@@ -2091,7 +2086,6 @@ test("a login change in no part still teaches its function and why", { timeout: 
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
-  delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
   const commit = (message) => (git("add", "-A"), git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message), git("rev-parse", "HEAD"));
   const auth = (callback) => `import { NextAuthOptions } from "next-auth"\n\nexport const authOptions: NextAuthOptions = {\n  callbacks: {\n${callback}    async session({ session }) {\n      return session\n    },\n  },\n}\n`;
@@ -2147,7 +2141,6 @@ test("Teach me: from where I left off moves on, the whole app walks every part, 
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
-  delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
   const commit = (message) => (git("add", "-A"), git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message), git("rev-parse", "HEAD"));
   const source = (name, n) => `def ${name}():\n    return ${n}\n\nif __name__ == "__main__":\n    ${name}()\n`;
@@ -2326,7 +2319,6 @@ test("an open lesson tab shows the next lesson in place and marks it until viewe
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
-  delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
   const commit = (message) => (git("add", "-A"), git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message), git("rev-parse", "HEAD"));
   const open = (from, to) => execFileSync("uv", ["run", "-q", "meet-your-code", "lessons", "open", dir, from, to], { env, timeout: 90_000 }).toString();
@@ -2556,7 +2548,6 @@ test("a preset chosen on the page changes how the next lesson reaches you", { ti
   const home = mkdtempSync(join(tmpdir(), "myc-home-"));
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_OPEN: "print", MEET_YOUR_CODE_HOME: home, MEET_YOUR_CODE_AGENTS: join(home, "agents") }; // launchd stays out (#9351)
   delete env.MEET_YOUR_CODE_MODEL;
-  delete env.ASBUILT_MODEL;
   const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
   const open = (from, to) => execFileSync("uv", ["run", "-q", "meet-your-code", "lessons", "open", dir, from, to], { env, timeout: 90_000 }).toString();
   // Each commit adds a function, which teaches at every preset's threshold (behaviour).

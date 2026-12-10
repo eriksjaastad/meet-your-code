@@ -348,6 +348,16 @@ class TeacherTest(unittest.TestCase):
         unnamed = check_teach_back(self.packet, "secrets", wrong[2])
         self.assertEqual((unnamed["named"], [m["where"] for m in unnamed["missed"]]), ([], ["lines 4-9 of kiln.py"]))
 
+    def test_a_setting_is_named_only_in_capitals_and_as_a_whole_word(self):
+        """#9492: "the plan path" never credits the learner with naming PATH; a function name still ignores case."""
+        mentions = teacher._mentions
+        self.assertFalse(mentions("it reads the plan path you give it", "PATH"))
+        self.assertFalse(mentions("it reads MY_PATH", "PATH"))
+        self.assertTrue(mentions("it reads PATH first", "PATH"))
+        self.assertTrue(mentions("Fire_Kiln runs it", "fire_kiln"))
+        back = check_teach_back(self.packet, "secrets", "it reads the studio_api_key")
+        self.assertEqual(back["named"], [], "a key written in small letters is not the key")
+
     def test_every_teach_back_item_is_tied_to_the_lines_it_was_parsed_from(self):
         """#9297: right, missed and wrong each point at a line of code the parser found."""
         sources = {}

@@ -609,9 +609,17 @@ def _facts(question: dict) -> list[dict]:
     return facts
 
 
+_UPPER_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+
+
 def _mentions(text: str, name: str) -> bool:
-    """Whether `text` names `name` as a whole word (so "entry" never counts as "try")."""
-    return bool(name) and re.search(rf"(?<![\w.]){re.escape(name.lower())}(?![\w])", text) is not None
+    """Whether `text` names `name` as a whole word (so "entry" never counts as "try"). An all-capitals name, such as an
+    environment setting, must be written in capitals: "the plan path" never names PATH (#9492)."""
+    if not name:
+        return False
+    if not _UPPER_NAME.fullmatch(name):
+        text, name = text.lower(), name.lower()
+    return re.search(rf"(?<![\w.]){re.escape(name)}(?![\w])", text) is not None
 
 
 # What an answer can name that has a full parsed list to check against: env keys and written-out hosts.
@@ -655,6 +663,8 @@ def _shown(fact: dict) -> dict:
 def _what_it_does(question: dict) -> str:
     """What the code does, as the feedback after an answer opens with it: a part's in one or two plain sentences
     (#9492), a project question's in its own summary."""
+    if question.get("change"):  # a merge's question about what changed (#9492): the part, then the change
+        return " ".join(x for x in (question.get("about"), question["change"]) if x)
     return teach.plain_summary(question) if question.get("kind") in teach.LESSON_KINDS else question["vibe_summary"]
 
 
@@ -704,9 +714,8 @@ def _deterministic_teach_back(packet: dict, question: dict, student_text: str) -
     and the verdict is `not_checked`. It puts the answer beside what the code does, each item tied
     to the lines it was parsed from, and leaves the comparison to the student.
     """
-    lowered = student_text.lower()
     facts = _facts(question)
-    named = [f for f in facts if any(_mentions(lowered, n) for n in f["names"])]
+    named = [f for f in facts if any(_mentions(student_text, n) for n in f["names"])]
     return {
         "question_id": question["id"],
         "question": question["question"],

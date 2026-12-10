@@ -1999,7 +1999,7 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
       // The merge's one question: answered at phone width (coached offline), then read back from the log at laptop width.
       const asked = merge.locator(".ov-merge-question");
       // a was charted before the merge, so the question is about what changed in it (#9492).
-      assert.equal(await asked.locator(".ov-merge-q").innerText(), "“This merge changed main in a.py. What does main do differently now?”");
+      assert.equal(await asked.locator(".ov-merge-q").innerText(), "“This merge changed the code inside main() in a.py. What does a do differently now?”");
       if (width === 375) {
         await asked.locator("textarea").fill("a returns three when run");
         await asked.locator('[data-action="merge-answer"]').click();
@@ -2093,7 +2093,7 @@ test("a merge that dropped the old default plan asks about it, and 'teach me' op
     await page.goto(`${await address}?from=${from}&to=${to}`);
     const asked = page.locator(".ov-merge-question");
     await asked.waitFor();
-    const question = "“This merge changed main in cli.py: it no longer uses DEFAULT_PLAN.exists and OLD_DEFAULT_PLAN. What does main do differently now?”";
+    const question = "“This merge took two things out of main() in cli.py (DEFAULT_PLAN.exists and OLD_DEFAULT_PLAN). What does cli do differently now, without them?”";
     assert.equal(await asked.locator(".ov-merge-q").innerText(), question);
     // A request is not an answer: it opens the part's walk, and nothing is logged.
     await asked.locator("textarea").fill("teach me how the code works");
@@ -2106,12 +2106,14 @@ test("a merge that dropped the old default plan asks about it, and 'teach me' op
     await page.locator('[data-action="back"]').click();
     await asked.waitFor();
     assert.equal(await asked.locator("textarea").inputValue(), "");
-    await asked.locator("textarea").fill("main reads the plan file it is given");
+    await asked.locator("textarea").fill("main reads the plan path it is given");
     await asked.locator('[data-action="merge-answer"]').click();
     const check = asked.locator(".ov-check");
     await check.waitFor();
     const said = await check.innerText();
-    assert.match(said, /^cli is /, "it opens with what the part does");
+    assert.match(said, /^cli is .*\. This merge took two things out of main\(\) in cli\.py/, "it opens with the part and the change");
+    // The points are the change's facts, never the part's inventory; "plan path" names no PATH.
+    assert.deepEqual(await check.locator("li").allInnerTexts(), ["main() no longer uses DEFAULT_PLAN.exists, in cli.py.", "main() no longer uses OLD_DEFAULT_PLAN, in cli.py."]);
     assert.equal(said.split("can't tell").length - 1, 1, "the honesty line, once");
     assert.ok((await check.locator("li").count()) <= 3);
     assert.doesNotMatch(said, /lines? \d+|functions and classes in/, "no bare line numbers, no counts");
@@ -2182,7 +2184,7 @@ test("a second change teaches only the new part, after a server restart", { time
     assert.deepEqual(await names(page.locator(".ov-changed[data-action=open-changed]")), ["b"], "only b is new");
     assert.deepEqual(await names(page.locator(".ov-taught")), ["a"], "a is marked, not taught again");
     assert.equal(await page.locator('.ov-taught[data-name="a"] .ov-taught-badge').innerText(), "taught");
-    assert.equal(await page.locator(".ov-merge-q").innerText(), "“This merge changed run in b.py. What does run do differently now?”");
+    assert.equal(await page.locator(".ov-merge-q").innerText(), "“This merge changed the code inside run() in b.py. What does b do differently now?”");
     assert.deepEqual(errors, []);
     const lines = readFileSync(join(home, "taught.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
     assert.deepEqual(lines.map((l) => [l.from, l.to, l.parts]), [[first, second, ["component:python:a"]], [first, third, ["component:python:b"]]]);

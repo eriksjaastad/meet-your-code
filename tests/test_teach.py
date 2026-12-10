@@ -504,21 +504,30 @@ class ComponentLessonTest(unittest.TestCase):
         self.assertEqual(teach.plain_summary({"vibe_summary": "a and b meet in c."}), "a and b meet in c.", "a pair's own words")
 
     def test_the_merge_question_asks_about_the_function_that_changed(self):
-        """#9492: a part charted before the merge is asked what changed in it; its walk's function first."""
+        """#9492: a part charted before the merge is asked what changed in it, its walk's function first, in plain words
+        before the code's names; its facts and opening sentence are the change's, not the whole part's."""
         shop = self.by_id["component:python:shop"]
-        main_changed = {"file": "shop/cli.py", "name": "main", "how": "changed", "gone": ["OLD_PLAN", "PLAN.exists"], "added": []}
-        other = {"file": "shop/other.py", "name": "tidy", "how": "changed", "gone": [], "added": []}
-        self.assertEqual(
-            teach.change_question(shop, [other, main_changed]),
-            "This merge changed main in shop/cli.py: it no longer uses OLD_PLAN and PLAN.exists. What does main do differently now?",
-        )
+        main_changed = {"file": "shop/cli.py", "name": "main", "line": 4, "how": "changed", "gone": ["OLD_PLAN", "PLAN.exists"], "added": []}
+        other = {"file": "shop/other.py", "name": "tidy", "line": 1, "how": "changed", "gone": [], "added": []}
+        asked = teach.change_lesson(shop, [other, main_changed])
+        self.assertEqual(asked["question"], "This merge took two things out of main() in cli.py (OLD_PLAN and PLAN.exists). "
+                                            "What does shop do differently now, without them?")
+        self.assertEqual(asked["change"], "This merge took two things out of main() in cli.py (OLD_PLAN and PLAN.exists).")
+        self.assertEqual([f["text"] for f in asked["facts"]], ["main() no longer uses OLD_PLAN", "main() no longer uses PLAN.exists"])
+        self.assertEqual((asked["id"], shop["question"]), (shop["id"], "What is shop for?"), "the part's own lesson is untouched")
         # Off the walk: a changed function before a new one, and a class gives way to its changed method.
-        methods = [{"file": "m.py", "name": "fresh", "how": "new"}, {"file": "m.py", "name": "Box", "how": "changed"},
-                   {"file": "m.py", "name": "Box.save", "how": "changed", "gone": [], "added": ["os.replace"]}]
-        self.assertEqual(teach.change_question(shop, methods),
-                         "This merge changed Box.save in m.py: it now uses os.replace. What does Box.save do differently now?")
-        self.assertEqual(teach.change_question(shop, methods[:1]), "This merge added fresh to m.py. What does fresh do?")
-        self.assertEqual(teach.change_question(shop, [other]), "This merge changed tidy in shop/other.py. What does tidy do differently now?")
+        methods = [{"file": "m.py", "name": "fresh", "line": 1, "how": "new"}, {"file": "m.py", "name": "Box", "line": 3, "how": "changed"},
+                   {"file": "m.py", "name": "Box.save", "line": 4, "how": "changed", "gone": [], "added": ["os.replace"]}]
+        self.assertEqual(teach.change_lesson(shop, methods)["question"],
+                         "This merge gave Box.save() in m.py one thing new to use (os.replace). What does shop do with it now?")
+        both = {**main_changed, "added": ["NEW_PLAN"]}
+        self.assertEqual(teach.change_lesson(shop, [both])["change"],
+                         "This merge changed what main() in cli.py uses: it stopped using two things and started using one thing "
+                         "(stopped: OLD_PLAN and PLAN.exists; started: NEW_PLAN).")
+        self.assertEqual(teach.change_lesson(shop, methods[:1])["question"], "This merge added a new function, fresh(), to m.py. What does fresh() do for shop?")
+        quiet = teach.change_lesson(self.by_id["shared:python:shop/store.py"], [other])
+        self.assertEqual(quiet["question"], "This merge changed the code inside tidy() in other.py. What does the code in store.py do differently now?")
+        self.assertEqual([f["text"] for f in quiet["facts"]], ["the code inside tidy() changed"])
 
     def test_a_shared_file_is_walked_into_from_a_component_that_uses_it(self):
         store = self.by_id["shared:python:shop/store.py"]

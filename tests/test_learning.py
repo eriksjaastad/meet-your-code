@@ -14,7 +14,7 @@ from meet_your_code import changes, learning
 from meet_your_code.server import OverviewServer
 from test_changes import MergeCase, commit
 
-ALPHA_CHANGED = "This merge changed main in alpha.py. What does main do differently now?"
+ALPHA_CHANGED = "This merge changed the code inside main() in alpha.py. What does alpha do differently now?"
 
 
 class LearningLogTest(MergeCase):

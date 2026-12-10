@@ -219,7 +219,7 @@ class ChangesServerTest(MergeCase):
         """#9492: the merge question is about the changed function when the part was there before the merge."""
         found = json.loads(self.get(self.serve(self.snap), f"/changes.json?from={self.start}&to={self.end}")[1])
         asked = {p["name"]: p.get("question") for p in found["parts"]}
-        self.assertEqual(asked["alpha"], "This merge changed main in alpha.py. What does main do differently now?")
+        self.assertEqual(asked["alpha"], "This merge changed the code inside main() in alpha.py. What does alpha do differently now?")
         (self.root / "gamma.py").write_text('def run():\n    return 3\n\n\nif __name__ == "__main__":\n    run()\n')
         later = commit(self.root, "feat: A new script")
         payload = overview.build(self.root)

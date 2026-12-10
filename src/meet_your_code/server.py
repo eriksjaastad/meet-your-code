@@ -193,15 +193,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if data is None:
             return
 
-        def coach(question_id, answer):
-            return teacher.check_teach_back(self.drawn.teach_packet, question_id, answer, connection=Mock())
+        packet = self.drawn.teach_packet
 
-        def question_for(lesson, start, end):  # the question changes.json gave the page for this merge (#9492)
-            found = read_changes(snap, self.drawn.overview, self.drawn.teach_packet, start, end)
-            return next((p["question"] for p in found["parts"] if taught.part_id(p) == lesson["id"] and "question" in p), lesson.get("question"))
+        def coach(lesson, answer):  # checked against the facts of the question asked: the change's, for a change (#9492)
+            return teacher.check_teach_back({**packet, "lessons": [lesson]}, lesson["id"], answer, connection=Mock())
+
+        def lesson_for(lesson, start, end):  # the lesson changes.json gave the page this merge's question from (#9492)
+            return merge_lesson(snap, self.drawn.overview, packet, lesson, start, end)
 
         try:
-            result = learning.record(self.drawn.teach_packet, Path(snap["root"]).resolve(), snap.get("head"), data, coach, question_for)
+            result = learning.record(packet, Path(snap["root"]).resolve(), snap.get("head"), data, coach, lesson_for)
         except learning.AlreadyAsked as exc:
             return self._write_json(409, {"error": str(exc), "asked": exc.asked})
         except learning.Stale as exc:
@@ -477,6 +478,20 @@ class Server(http.server.ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
+def _change_lessons(found, verdict, payload, packet):
+    """{part id: the lesson its merge question is asked from} for each changed part that was charted before the merge
+    (not every file of it is new in it): a lesson about what changed in it (#9492), not about what the whole part is for."""
+    lessons_by_id = {x.get("id"): x for x in (packet or {}).get("lessons") or [] if isinstance(x, dict)}
+    files = {taught.part_id(p): p["files"] for p in changes.parts(payload)}
+    found_lessons = {}
+    for part in found["parts"]:
+        pid = taught.part_id(part)
+        functions = [{**fn, "file": path} for path in part["files"] for fn in (verdict["files"].get(path) or {}).get("functions") or []]
+        if functions and pid in lessons_by_id and files.get(pid, set()) - set(verdict["added"]):
+            found_lessons[pid] = teach.change_lesson(lessons_by_id[pid], functions)
+    return found_lessons
+
+
 def read_changes(snap, payload, packet, start, end):
     """changes.changes' answer for the merge start..end, with what changed in its code read once: the changed files in
     no part with their functions and the parser's reasons (#9399), and for each part charted before the merge the
@@ -489,15 +504,24 @@ def read_changes(snap, payload, packet, start, end):
         verdict = worth.classify(snap["root"], start, end)
     except (PlanError, OSError) as exc:
         return {**found, "uncharted_error": f"Could not read what changed inside the code: {exc}"}
-    lessons_by_id = {x.get("id"): x for x in (packet or {}).get("lessons") or [] if isinstance(x, dict)}
-    files = {taught.part_id(p): p["files"] for p in changes.parts(payload)}
+    changed = _change_lessons(found, verdict, payload, packet)
     for part in found["parts"]:
-        pid = taught.part_id(part)
-        functions = [{**fn, "file": path} for path in part["files"] for fn in (verdict["files"].get(path) or {}).get("functions") or []]
-        # A part none of whose files the merge added was charted before it: ask what changed, not what it is for.
-        if functions and pid in lessons_by_id and files.get(pid, set()) - set(verdict["added"]):
-            part["question"] = teach.change_question(lessons_by_id[pid], functions)
+        if taught.part_id(part) in changed:
+            part["question"] = changed[taught.part_id(part)]["question"]
     return {**found, "uncharted": worth.uncharted(verdict, found["outside"])}
+
+
+def merge_lesson(snap, payload, packet, lesson, start, end):
+    """The lesson the page asked this merge's question from, as read_changes gave it: `lesson`'s change lesson when the
+    part was charted before the merge, else `lesson` itself, as the page shows it when the code changes can't be read."""
+    found = changes.changes(snap, payload, start, end)
+    if not found["parts"]:
+        return lesson
+    try:
+        verdict = worth.classify(snap["root"], start, end)
+    except (PlanError, OSError):  # governance: allow-silent SF002: changes.json said why, and the page asked the lesson's own question
+        return lesson
+    return _change_lessons(found, verdict, payload, packet).get(lesson["id"], lesson)
 
 
 class OverviewServer(Server):

@@ -948,7 +948,7 @@ def _lesson(lid, kind, language, name, boxes, ids, path, start_note, purpose, wa
     facts = _walk_facts(steps)
     for key in keys:  # every key, never the first few: one left out could be contradicted unchecked
         bid = next(b for b in ids if any(((x.get("fact") or {}).get("name")) == key for x in boxes[b].get("security") or []))
-        facts.append({"name": key, "text": f"its code touches the environment setting {key}", "file": boxes[bid].get("file", ""), "lines": list(boxes[bid].get("lines") or [])})
+        facts.append({"name": key, "text": f"its code touches the environment setting {key}", "box": boxes[bid]["name"], "file": boxes[bid].get("file", ""), "lines": list(boxes[bid].get("lines") or [])})
     marked = [b for b in ids if _rank(boxes.get(b) or {}) < len(_MARK_ORDER)]
     return {
         "id": lid,
@@ -963,6 +963,7 @@ def _lesson(lid, kind, language, name, boxes, ids, path, start_note, purpose, wa
             else "A shared helper file holds code that two or more components both reach, so a change there reaches all of them."
         ),
         "vibe_summary": vibe,
+        "about": purpose[0] if purpose else "",
         "pro_summary": pro,
         "ways_in": list(ways),
         "used_by": list(users),
@@ -1086,6 +1087,44 @@ def lesson_text(lesson: dict, style: str) -> str:
     away = f"{hops} call{'' if hops == 1 else 's'} away from {first['box_name']}" if hops else "the entry function itself"
     what = f": {'it' if last['box_name'].endswith(')') else 'code in it'} {_and(last['does'])}" if last["does"] else ""
     return f"One concrete example: {last['box_name']}, at {last['span']}, is {away}{what}."
+
+
+def plain_summary(lesson: dict) -> str:
+    """What a part does in one or two plain sentences, for the feedback after an answer (#9492): what kind of part it
+    is, then the one path its walk follows and what the walk's end does. No counts and no line numbers."""
+    about = lesson.get("about")
+    if not about:  # a pair lesson says what it is in its own summary
+        return lesson.get("vibe_summary") or ""
+    steps = lesson.get("walk") or []
+    if not steps:
+        return about
+    first, last = steps[0], steps[-1]
+    path = f"It starts at {first['box_name']}" if len(steps) == 1 else f"One path through it runs from {first['box_name']} to {last['box_name']}"
+    if last["does"]:
+        who = "which" if last["box_name"].endswith(")") else f"where code in {last['box_name']}"
+        path += f", {who} {_and(last['does'])}"
+    return f"{about} {path}."
+
+
+def change_question(lesson: dict, functions: list[dict]) -> str:
+    """The merge's question about a part that was charted before the merge (#9492): what the merge changed in it, not
+    what the whole part is for. `functions` are worth's new or changed functions in the part's changed files, each with
+    its `file`. A function the part's walk passes through is asked about first, then a changed one; a class whose
+    changed method is listed too gives way to the method. The effect said is only what the parse shows: the names its
+    code no longer uses and now uses."""
+    listed = {(f["file"], f["name"]) for f in functions}
+    inner = [f for f in functions if not any(file == f["file"] and name.startswith(f["name"] + ".") for file, name in listed)]
+    walked = {(s.get("file"), s["box_name"].removesuffix("()").rsplit(".", 1)[-1]) for s in lesson.get("walk") or []}
+    fn = min(inner, key=lambda f: ((f["file"], f["name"].rsplit(".", 1)[-1]) not in walked, f["how"] != "changed"))
+    name, file = fn["name"], fn["file"]
+    if fn["how"] == "new":
+        return f"This merge added {name} to {file}. What does {name} do?"
+    said = [
+        *([f"no longer uses {_and(fn['gone'], 3)}"] if fn.get("gone") else []),
+        *([f"now uses {_and(fn['added'], 3)}"] if fn.get("added") else []),
+    ]
+    effect = f": it {', and '.join(said)}" if said else ""
+    return f"This merge changed {name} in {file}{effect}. What does {name} do differently now?"
 
 
 # How two components work together (#9296). Code that two components both reach is put in a shared

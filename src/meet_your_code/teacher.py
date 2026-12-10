@@ -546,7 +546,7 @@ def _facts(question: dict) -> list[dict]:
 
     def at(item: dict | None) -> dict:
         item = item or {}
-        return {"file": item.get("file") or "", "lines": list(item.get("lines") or [])}
+        return {"file": item.get("file") or "", "lines": list(item.get("lines") or []), "box": item.get("box") or ""}
 
     if question.get("kind") in teach.LESSON_KINDS:  # a component's lesson (#9295): its walk and env keys
         for fact in question.get("facts") or []:
@@ -602,6 +602,7 @@ def _facts(question: dict) -> list[dict]:
             "names": list(dict.fromkeys(n.removesuffix("()") for n in names if n)),
             "text": text,
             "where": _spot(place["file"], lines),
+            "box": place.get("box") or "",
             "file": place["file"],
             "line": lines[0] if lines else None,
         })
@@ -633,9 +634,28 @@ def _hosts_in(text: str) -> list[str]:
     return list(dict.fromkeys(found))
 
 
+def _point(fact: dict) -> str:
+    """A fact as one plain sentence that names its place in words, its function and file, never its line numbers
+    (#9492), such as: Its code touches the environment setting HOME, in home() in app/learn.py."""
+    text, box = fact["text"], fact.get("box") or ""
+    place = [*([f"in {box}"] if box and box not in text else []), *([f"in {fact['file']}"] if fact["file"] else [])]
+    # Only the fixed openers are capitalised: a fact that starts with a function's name keeps the name as written.
+    if text.startswith(("the ", "its ")):
+        text = text[0].upper() + text[1:]
+    if place:
+        return f"{text}, {' '.join(place)}."
+    return text if text.endswith(".") else f"{text}."
+
+
 def _shown(fact: dict) -> dict:
-    """The part of a fact the page shows: what the code does and where it is."""
-    return {"text": fact["text"], "where": fact["where"], "file": fact["file"], "line": fact["line"]}
+    """The part of a fact the page shows: what the code does, where it is, and both as one plain sentence."""
+    return {"text": fact["text"], "where": fact["where"], "file": fact["file"], "line": fact["line"], "point": _point(fact)}
+
+
+def _what_it_does(question: dict) -> str:
+    """What the code does, as the feedback after an answer opens with it: a part's in one or two plain sentences
+    (#9492), a project question's in its own summary."""
+    return teach.plain_summary(question) if question.get("kind") in teach.LESSON_KINDS else question["vibe_summary"]
 
 
 def _absent(text: str, name: str) -> dict:
@@ -697,10 +717,10 @@ def _deterministic_teach_back(packet: dict, question: dict, student_text: str) -
         "wrong": [],
         "missed": [_shown(f) for f in facts if f not in named],
         "not_found": [_shown(x) for x in _not_in_code(packet, question, student_text)],
-        "what_the_code_does": question["vibe_summary"],
+        "what_the_code_does": _what_it_does(question),
         "coach_reply": (
             "Offline, Meet Your Code can't tell whether your explanation is right, only what your code does. "
-            "Check each thing you named against the lines shown."
+            "Check each thing you named against the code."
         ),
         "box_ids": list(question.get("box_ids") or []),
     }
@@ -769,7 +789,7 @@ def _parse_teach_back_reply(
         "wrong": [*(_shown(known[i]) for i in wrong), *(_shown(claims[i]) for i in unsupported)],
         "missed": [_shown(known[i]) for i in missing],
         "not_found": [_shown(claims[i]) for i in claims if i not in unsupported],
-        "what_the_code_does": question["vibe_summary"],
+        "what_the_code_does": _what_it_does(question),
         "coach_reply": coach.strip(),
         "box_ids": box_ids,
     }

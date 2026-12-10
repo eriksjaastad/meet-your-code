@@ -342,6 +342,7 @@ class TeacherTest(unittest.TestCase):
         self.assertEqual(named["named"], [{
             "text": "fire_kiln() reads STUDIO_API_KEY from the environment",
             "where": "lines 4-9 of kiln.py", "file": "kiln.py", "line": 4,
+            "point": "fire_kiln() reads STUDIO_API_KEY from the environment, in kiln.py.",
         }])
         self.assertEqual(named["missed"], [])
         unnamed = check_teach_back(self.packet, "secrets", wrong[2])
@@ -483,8 +484,10 @@ class TeacherTest(unittest.TestCase):
                                connection=self.live(correct_fact_ids=["F1", "F2"], box_ids=[packet["box_ids"][0]]))
         self.assertEqual((res["source"], res["verdict"]), ("model", "solid"))
         self.assertEqual(res["right"], [
-            {"text": "load() reads A_KEY from the environment", "where": "lines 3-4 of app.py", "file": "app.py", "line": 3},
-            {"text": "save() reads B_KEY from the environment", "where": "lines 6-7 of app.py", "file": "app.py", "line": 6},
+            {"text": "load() reads A_KEY from the environment", "where": "lines 3-4 of app.py", "file": "app.py", "line": 3,
+             "point": "load() reads A_KEY from the environment, in app.py."},
+            {"text": "save() reads B_KEY from the environment", "where": "lines 6-7 of app.py", "file": "app.py", "line": 6,
+             "point": "save() reads B_KEY from the environment, in app.py."},
         ])
         self.assertEqual((res["wrong"], res["missed"]), ([], []))
         # Any fact judged wrong means it is never "solid"; one left out is "partial".
@@ -504,7 +507,7 @@ class TeacherTest(unittest.TestCase):
         self.assertEqual((negated["verdict"], negated["wrong"]), ("solid", []))
         self.assertEqual(len(negated["not_found"]), 1)
         self.assertIn("C_KEY", negated["not_found"][0]["text"])
-        self.assertEqual(set(negated["not_found"][0]), {"text", "where", "file", "line"})
+        self.assertEqual(set(negated["not_found"][0]), {"text", "where", "file", "line", "point"})
         # The model sees each not-found name by id, and one the answer claims the code uses is
         # wrong: "load reads A_KEY and also C_KEY" is never solid, even with every fact right.
         prompts = []
@@ -541,7 +544,7 @@ class TeacherTest(unittest.TestCase):
                     self.assertNotEqual(res["verdict"], "solid", (qid, split))
                     self.assertEqual(len(res["wrong"]), len(pick["wrong"]))
                 for item in (*res["right"], *res["wrong"], *res["missed"]):
-                    self.assertEqual(set(item), {"text", "where", "file", "line"})
+                    self.assertEqual(set(item), {"text", "where", "file", "line", "point"})
 
     def test_every_parsed_fact_is_graded_however_many_there_are(self):
         """A fact left out of the check could be contradicted unseen; count against the source."""

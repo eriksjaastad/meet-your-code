@@ -700,7 +700,18 @@ function facts(title, items) {
   return `<p><strong>${esc(title)}</strong></p><ul>${rows.slice(0, SHOWN_FACTS).map((x) => `<li>${esc(x.text)}${where(x)}</li>`).join("")}${more}</ul>`;
 }
 
-/** A teach-back result. Offline (`not_checked`) it never says right or wrong: it shows what the code does. */
+// At most three points an answer left out (#9492), each one plain sentence naming its place in words, never line numbers.
+const SHOWN_POINTS = 3;
+function points(title, items) {
+  const rows = list(items).filter((x) => typeof x?.point === "string" || typeof x?.text === "string");
+  if (!rows.length) return "";
+  return `<p><strong>${esc(title)}</strong></p><ul>${rows.slice(0, SHOWN_POINTS).map((x) => `<li>${esc(x.point ?? x.text)}</li>`).join("")}</ul>`;
+}
+
+export const OFFLINE_NOTE = "Offline, Meet Your Code can't tell whether your explanation is right; it can only show what your code does.";
+
+/** A teach-back result. Offline (`not_checked`) it never says right or wrong: it opens with what the part does in plain
+ * words, then at most three points the answer did not mention, then says once that it can't judge the answer (#9492). */
 export function renderCheck(result, answer = "") {
   // The question's answer is often already on the page: point at it rather than print it twice.
   const codeDoes = (text) =>
@@ -713,11 +724,11 @@ export function renderCheck(result, answer = "") {
   // Only a model's judgement is ever shown as a verdict; anything else reads as unchecked, never as a pass.
   if (result.source !== "model" || !Object.hasOwn(VERDICT_TEXT, result.verdict)) {
     return `<div class="ov-check" data-verdict="not_checked">
-      <p><strong>Meet Your Code can't tell whether your explanation is right.</strong> It can show you what your code does.</p>
       ${codeDoes(result.what_the_code_does)}
-      ${facts("You named these. Check you said what the code does:", result.named)}
-      ${facts("You missed these:", result.missed)}
+      ${points("You named these. Check you said what the code does:", result.named)}
+      ${points("Your answer didn't mention:", result.missed)}
       ${facts("Not found in your code:", result.not_found)}
+      <p class="ov-card-meta">${OFFLINE_NOTE}</p>
     </div>`;
   }
   return `<div class="ov-check" data-verdict="${esc(result.verdict)}">
@@ -1275,9 +1286,18 @@ export function mergeLesson(changes, teach) {
   const lessons = list(teach?.lessons);
   for (const p of newParts(changes)) {
     const found = lessons.find((x) => x?.id === `${p?.kind}:${p?.language}:${p?.name}` && typeof x.question === "string");
-    if (found) return found;
+    // A part charted before the merge is asked about what the merge changed in it (#9492), as the server worked it out.
+    if (found) return typeof p.question === "string" ? { ...found, question: p.question } : found;
   }
   return undefined;
+}
+
+// What reads as asking to be taught rather than an answer (#9492): such words open the part's lesson and are never graded.
+const REQUEST = /^\s*(?:please\s+)?(?:teach me|explain|show me|tell me|walk me through|how does|how do|what does)\b/i;
+
+/** Whether `text` typed in the answer box is a request or a question (it ends in "?"), not an answer. */
+export function isRequest(text) {
+  return REQUEST.test(text) || /\?\s*$/.test(text);
 }
 
 const OUTCOME_TEXT = { answered: "Answered", skipped: "Skipped" };
@@ -1954,6 +1974,24 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
         save();
         merge = { ...merge, error: "write your answer first, or skip it" };
         draw();
+        return;
+      }
+      if (isRequest(text)) {
+        // Asked to be taught: open the part's lesson walk instead; nothing is logged, and the question waits on the first screen.
+        const opened = lessonState(data, value("data-question"), state.mode);
+        if (!opened) {
+          save();
+          merge = { ...merge, error: "that reads as a question, not an answer: answer in your own words, or skip it" };
+          draw();
+          return;
+        }
+        const box = root.querySelector?.('[name="merge_answer"]');
+        if (box) box.value = "";
+        merge = { ...merge, text: "", error: null };
+        if (teaching) teaching = { ...teaching, tour: null, picking: false };
+        state = opened;
+        draw();
+        (root.querySelector?.(".ov-walk") || root).scrollIntoView?.({ block: "start" }); // straight to the step-by-step walk
         return;
       }
       logMerge(value("data-question"), { outcome: "answered", answer: text });

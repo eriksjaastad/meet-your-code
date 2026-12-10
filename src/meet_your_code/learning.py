@@ -96,7 +96,7 @@ def _append(fd, path, entry):
 
 def validate(packet, body):
     """The request's (from, to, lesson, outcome, answer), or a PlanError naming what is wrong with it.
-    The question's text comes from the packet, never from the request."""
+    The question's text never comes from the request: the server works it out (#9492)."""
     start, end = body.get("from"), body.get("to")
     for sha in (start, end):
         if not isinstance(sha, str) or not SHA.fullmatch(sha):
@@ -126,14 +126,16 @@ def validate(packet, body):
     return start, end, lesson, outcome, answer and answer.strip()
 
 
-def record(packet, root, head, body, coach):
-    """Log one answer or skip for a merge question; `coach(question_id, answer)` is the teach-back check and
+def record(packet, root, head, body, coach, question_for):
+    """Log one answer or skip for a merge question; `coach(question_id, answer)` is the teach-back check,
+    `question_for(lesson, start, end)` the question the page asked (about what the merge changed, #9492) and
     `head` the commit the overview (and so the question) was drawn from.
     Returns {"asked": ..., "check": result or None}. A merge already in the log is refused (one question per
     merge), and an answer whose coaching failed is not logged, so it can be answered again."""
     start, end, lesson, outcome, answer = validate(packet, body)
     if end != head:  # a tab from an earlier merge, after the next one restarted the server on newer code
         raise Stale("this page is from an earlier merge than the code now shown; reload it")
+    question = question_for(lesson, start, end)
     path = log_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _LOCK:
@@ -151,7 +153,7 @@ def record(packet, root, head, body, coach):
                 "to": end,
                 "component": {"kind": lesson.get("kind"), "language": lesson.get("language"), "name": lesson.get("name")},
                 "question_id": lesson["id"],
-                "question": lesson.get("question"),
+                "question": question,
                 "outcome": outcome,
             }
             if check is not None:

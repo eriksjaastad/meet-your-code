@@ -128,8 +128,8 @@ def _empty():
     """The facts of a file that is not there. defs: {qualified name: (shape with strings, shape without)};
     calls: {(owner, resolved callee)}; names: {bound name: (module, name in it)}; access: {(owner, kind, what)};
     sensitive: owners that handle login, secrets or user input; fails: Counter per owner; lines: {qualified name:
-    the line its definition starts on}."""
-    return {"exact": "", "shape": "", "defs": {}, "lines": {}, "calls": set(), "imports": set(), "names": {}, "routes": set(),
+    the line its definition starts on}; uses: {qualified name: the names its Python code reads or sets}."""
+    return {"exact": "", "shape": "", "defs": {}, "lines": {}, "uses": {}, "calls": set(), "imports": set(), "names": {}, "routes": set(),
             "fails": Counter(), "hosts": set(), "marks": Counter(), "access": set(), "sensitive": set(), "toplevel": ""}
 
 
@@ -216,6 +216,14 @@ def _blank(node):
     return ast.dump(_Shape(True).visit(ast.parse(ast.unparse(node), mode="eval"))) if node is not None else ""
 
 
+def _uses(node):
+    """The names and dotted names a definition's code reads or sets, whole chains only (`a.b.c`, not also `a.b`
+    or `a`), so what a changed function stopped or started using can be said (#9492)."""
+    inner = {id(n.value) for n in ast.walk(node) if isinstance(n, ast.Attribute)}
+    return {name for n in ast.walk(node) if isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in inner
+            and (name := _dotted(n))}
+
+
 class _PythonFacts(ast.NodeVisitor):
     def __init__(self, name, facts, sensitive_names):
         self.name, self.facts, self.sensitive_names, self.stack, self.guards = name, facts, sensitive_names, [], []
@@ -228,6 +236,7 @@ class _PythonFacts(ast.NodeVisitor):
         holder = ast.Module(body=[node], type_ignores=[])
         self.facts["defs"][qual] = (_dump(holder, False, ""), _dump(holder, True, ""))
         self.facts["lines"][qual] = node.lineno
+        self.facts["uses"][qual] = _uses(node)
         for deco in node.decorator_list:
             if _GUARD.search(_dotted(deco) or ""):
                 self.facts["sensitive"].add(qual)
@@ -766,35 +775,50 @@ def _imported_at(root, commit, package, local):
     return False
 
 
+def _difference(these, those):
+    """The names in `these` that `those` does not use at all, sorted: not one `those` still reaches into (plan, while
+    plan.read_text is still used), and not one whose leading part is listed too (OLD_PLAN covers OLD_PLAN.exists)."""
+    left = {n for n in these - those if not any(u.startswith(n + ".") for u in those)}
+    return [n for n in sorted(left) if not any(n.startswith(other + ".") for other in left)]
+
+
 def _functions(old, new):
     """[{"name", "line", "how"}] for the definitions in `new` that are new ("new") or whose code changed ("changed")
-    since `old`, in line order; a definition only renamed, or only reworded in its comments, is neither."""
+    since `old`, in line order; a definition only renamed, or only reworded in its comments, is neither. A changed
+    Python one also lists the names its code no longer uses ("gone") and now uses ("added"), for the merge question."""
     old = old or _empty()
     renames = _renames(old, new)
     found = []
     for name, (exact, _shape) in new["defs"].items():
-        before = old["defs"].get(renames.get(name, name))
+        was = renames.get(name, name)
+        before = old["defs"].get(was)
         if before is None or before[0] != exact:
-            found.append({"name": name, "line": new["lines"].get(name), "how": "new" if before is None else "changed"})
+            fn = {"name": name, "line": new["lines"].get(name), "how": "new" if before is None else "changed"}
+            if before is not None and name in new["uses"]:
+                then, now = old["uses"].get(was, set()), new["uses"][name]
+                fn.update(gone=_difference(then, now), added=_difference(now, then))
+            found.append(fn)
     return sorted(found, key=lambda f: (f["line"] or 0, f["name"]))
 
 
 def classify(root, start, end):
     """{"weight": "big"|"behaviour"|"code"|"", "reasons": [(weight, why)], "files": {path: {"reasons": [(weight,
-    why, plain)], "functions": [...]}}} for the change start..end. Every reason belongs to one changed file, so a
+    why, plain)], "functions": [...]}}, "added": [paths new in it]} for the change start..end. Every reason belongs to one changed file, so a
     lesson can show, for a file in no charted part, why it was opened and which functions changed (#9399). `plain`
     says the same for a newcomer, without the file's name the lesson already shows beside it (#9400)."""
     root = Path(root)
     for sha in (start, end):
         if not isinstance(sha, str) or not changes.SHA.fullmatch(sha):
             raise PlanError(f"not a full commit id: {sha!r}")
-    files, code, seen = {}, [], {}
+    files, code, seen, added = {}, [], {}, []
 
     def note(path, *found):
         files.setdefault(path, {"reasons": [], "functions": []})["reasons"].extend(found)
 
     for status, old_path, new_path in _diff(root, start, end):
         path = new_path or old_path
+        if old_path is None:
+            added.append(path)
         what = kind(path)
         if what in ("python", "javascript"):
             if status.startswith("R100") and kind(old_path) == what:
@@ -845,17 +869,14 @@ def classify(root, start, end):
     reasons = [(weight, why) for path in order for weight, why, _ in files[path]["reasons"]]
     weights = {weight for weight, _ in reasons}
     top = next((w for w in ("big", "behaviour", "code") if w in weights), "")
-    return {"weight": top, "reasons": reasons, "files": files}
+    return {"weight": top, "reasons": reasons, "files": files, "added": added}
 
 
-def uncharted(root, start, end, paths):
+def uncharted(verdict, paths):
     """[{"file", "functions", "reasons", "plain"}] for each of `paths` (changed files the overview puts in no part)
-    that the parser has something to say about: its new or changed functions with their lines, and why the change
-    weighs what it does, in classify's words (`reasons`) and in plain ones (`plain`, #9400). A file only tests, docs
-    or styles touched says nothing and is left out."""
-    if not paths:
-        return []
-    verdict = classify(root, start, end)
+    that the parser has something to say about in classify's `verdict`: its new or changed functions with their lines,
+    and why the change weighs what it does, in classify's words (`reasons`) and in plain ones (`plain`, #9400). A file
+    only tests, docs or styles touched says nothing and is left out."""
     found = []
     for path in paths:
         facts = verdict["files"].get(path) or {"reasons": [], "functions": []}

@@ -196,8 +196,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         def coach(question_id, answer):
             return teacher.check_teach_back(self.drawn.teach_packet, question_id, answer, connection=Mock())
 
+        def question_for(lesson, start, end):  # the question changes.json gave the page for this merge (#9492)
+            found = read_changes(snap, self.drawn.overview, self.drawn.teach_packet, start, end)
+            return next((p["question"] for p in found["parts"] if taught.part_id(p) == lesson["id"] and "question" in p), lesson.get("question"))
+
         try:
-            result = learning.record(self.drawn.teach_packet, Path(snap["root"]).resolve(), snap.get("head"), data, coach)
+            result = learning.record(self.drawn.teach_packet, Path(snap["root"]).resolve(), snap.get("head"), data, coach, question_for)
         except learning.AlreadyAsked as exc:
             return self._write_json(409, {"error": str(exc), "asked": exc.asked})
         except learning.Stale as exc:
@@ -240,19 +244,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         start, end, review = (query.get(name, [""])[-1] for name in ("from", "to", "review"))
         review = review if review in lessons.REVIEWS else None
         try:
-            found = changes.changes(snap, self.drawn.overview, start, end)
+            found = read_changes(snap, self.drawn.overview, self.drawn.teach_packet, start, end)
             if found["drawn"] == "match":  # which of its parts were taught before and have not changed since (#9349)
                 taught.mark(snap, self.drawn.overview, found, start, end, review)
         except PlanError as exc:
             return self._write_json(400, {"error": str(exc)})
         except OSError as exc:
             return self._write_json(500, {"error": f"could not read what was taught before: {exc}"})
-        # What the lesson teaches for changed files in no part (#9399): their functions and the parser's reasons. The
-        # lesson's parts still show when these cannot be read; the page says why they are missing.
-        try:
-            found["uncharted"] = worth.uncharted(snap["root"], start, end, found["outside"])
-        except (PlanError, OSError) as exc:
-            found["uncharted_error"] = f"Could not read what changed outside the charted parts: {exc}"
         if review:  # a scheduled session also counts the small changes no lesson opened for (#9351)
             try:
                 found.update({"review": review, "quiet": schedule.quiet_counts(snap["root"], start, end)})
@@ -477,6 +475,29 @@ class Server(http.server.ThreadingHTTPServer):
         """A page that closes its tab ends its stream with a broken pipe or reset: not an error to print."""
         if not isinstance(sys.exc_info()[1], ConnectionError):
             super().handle_error(request, client_address)
+
+
+def read_changes(snap, payload, packet, start, end):
+    """changes.changes' answer for the merge start..end, with what changed in its code read once: the changed files in
+    no part with their functions and the parser's reasons (#9399), and for each part charted before the merge the
+    question about what changed in it (#9492). When the code changes cannot be read, `uncharted_error` says why and the
+    parts keep their lessons' own questions; the lesson's parts still show."""
+    found = changes.changes(snap, payload, start, end)
+    if not (found["parts"] or found["outside"]):
+        return {**found, "uncharted": []}
+    try:
+        verdict = worth.classify(snap["root"], start, end)
+    except (PlanError, OSError) as exc:
+        return {**found, "uncharted_error": f"Could not read what changed inside the code: {exc}"}
+    lessons_by_id = {x.get("id"): x for x in (packet or {}).get("lessons") or [] if isinstance(x, dict)}
+    files = {taught.part_id(p): p["files"] for p in changes.parts(payload)}
+    for part in found["parts"]:
+        pid = taught.part_id(part)
+        functions = [{**fn, "file": path} for path in part["files"] for fn in (verdict["files"].get(path) or {}).get("functions") or []]
+        # A part none of whose files the merge added was charted before it: ask what changed, not what it is for.
+        if functions and pid in lessons_by_id and files.get(pid, set()) - set(verdict["added"]):
+            part["question"] = teach.change_question(lessons_by_id[pid], functions)
+    return {**found, "uncharted": worth.uncharted(verdict, found["outside"])}
 
 
 class OverviewServer(Server):

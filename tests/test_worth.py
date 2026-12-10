@@ -394,6 +394,24 @@ SIGN_IN = '''\
 PAGE_TSX = 'import { authOptions } from "../lib/auth"\nexport default function Page() {\n  return <p>{String(authOptions)}</p>\n}\n'
 
 
+class ChangedNamesTest(WorthCase):
+    def test_a_changed_function_says_what_it_no_longer_and_now_uses(self):
+        """#9492, PR #105's shape: main dropped the fallback to an old default plan path."""
+        cli = ('from pathlib import Path\n\nPLAN = Path("p")\n{old}\n\ndef main(plan=PLAN):\n'
+               '{body}    return plan.read_text()\n')
+        (self.root / "cli.py").write_text(cli.format(
+            old='OLD_PLAN = Path("o")\n', body="    if not PLAN.exists() and OLD_PLAN.exists():\n        plan = OLD_PLAN\n"))
+        start = commit(self.root, "fallback")
+        self.assertEqual(worth.classify(self.root, self.base, start)["added"], ["cli.py"])
+        (self.root / "cli.py").write_text(cli.format(old="", body=""))
+        end = commit(self.root, "drop it")
+        verdict = worth.classify(self.root, start, end)
+        self.assertEqual(verdict["added"], [])
+        [main] = verdict["files"]["cli.py"]["functions"]
+        # plan is still reached into (plan.read_text), and OLD_PLAN covers OLD_PLAN.exists.
+        self.assertEqual((main["name"], main["how"], main["gone"], main["added"]), ("main", "changed", ["OLD_PLAN", "PLAN.exists"], []))
+
+
 class UnchartedTest(WorthCase):
     """A teach-worthy change in a file no part owns still has something to teach (#9399): the taxonomy step-4 shape,
     a signIn callback added to the NextAuth options object in lib/auth.ts."""
@@ -414,7 +432,7 @@ class UnchartedTest(WorthCase):
         self.assertNotIn("lib/auth.ts", {f for p in found["parts"] for f in p["files"]}, "no part owns it")
         self.assertIn("lib/auth.ts", found["outside"])
 
-        [shown] = worth.uncharted(self.root, start, end, found["outside"])
+        [shown] = worth.uncharted(verdict, found["outside"])
         self.assertEqual(shown["file"], "lib/auth.ts")
         self.assertEqual(shown["functions"], [{"name": "signIn", "line": 7, "how": "new"}])
         self.assertIn("new function: signIn in lib/auth.ts", shown["reasons"])
@@ -452,7 +470,7 @@ class UnchartedTest(WorthCase):
                 end = commit(self.root, "change")
                 verdict = worth.classify(self.root, self.base, end)
                 self.assertTrue(worth.teaches(verdict))
-                shown = worth.uncharted(self.root, self.base, end, list(files))
+                shown = worth.uncharted(verdict, list(files))
                 self.assertEqual([s["file"] for s in shown], list(files))
                 self.assertTrue(all(s["reasons"] for s in shown))
                 for s in shown:  # every teaching reason has its plain form, free of the parser's words (#9400)
@@ -468,8 +486,9 @@ class UnchartedTest(WorthCase):
         (self.root / "README.md").write_text("more\n")
         (self.root / "tests/test_app.py").write_text("def test_z():\n    assert 2\n")
         end = commit(self.root, "docs")
-        self.assertEqual(worth.uncharted(self.root, self.base, end, ["README.md", "tests/test_app.py"]), [])
-        self.assertEqual(worth.uncharted(self.root, self.base, end, []), [])
+        verdict = worth.classify(self.root, self.base, end)
+        self.assertEqual(worth.uncharted(verdict, ["README.md", "tests/test_app.py"]), [])
+        self.assertEqual(worth.uncharted(verdict, []), [])
 
 
 class KindTest(unittest.TestCase):

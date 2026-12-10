@@ -14,6 +14,8 @@ from meet_your_code import changes, learning
 from meet_your_code.server import OverviewServer
 from test_changes import MergeCase, commit
 
+ALPHA_CHANGED = "This merge changed main in alpha.py. What does main do differently now?"
+
 
 class LearningLogTest(MergeCase):
     def setUp(self):
@@ -66,7 +68,8 @@ class LearningLogTest(MergeCase):
         )
         self.assertEqual((line["repo"], line["from"], line["to"]), (str(self.root.resolve()), self.start, self.end))
         self.assertEqual(line["component"], {"kind": "component", "language": "python", "name": "alpha"})
-        self.assertEqual((line["question"], line["answer"]), ("What is alpha for?", "alpha doubles what the shared helper returns"))
+        # alpha was charted before the merge, so the question is about what changed in it (#9492).
+        self.assertEqual((line["question"], line["answer"]), (ALPHA_CHANGED, "alpha doubles what the shared helper returns"))
         coaching = line["coaching"]
         self.assertEqual((coaching["source"], coaching["verdict"]), ("curriculum", "not_checked"))  # offline: Mock
         for field in ("right", "missed", "wrong", "named"):
@@ -186,7 +189,7 @@ class LearningLogTest(MergeCase):
         self.post(self.body(outcome="answered", answer="it doubles"))
         asked = self.changes_json()["asked"]
         self.assertEqual(asked["outcome"], "answered")
-        self.assertEqual(asked, {"outcome": "answered", "question": "What is alpha for?"}, "only what the page shows")
+        self.assertEqual(asked, {"outcome": "answered", "question": ALPHA_CHANGED}, "only what the page shows")
         self.assertIsNone(self.changes_json(self.end, self.start)["asked"], "another range was not asked")
 
     def test_an_unreadable_log_is_said_on_the_page_not_a_failed_merge(self):

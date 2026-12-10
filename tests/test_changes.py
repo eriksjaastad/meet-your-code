@@ -13,8 +13,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from meet_your_code import changes, cli, overview
-from meet_your_code.server import OverviewServer
+from meet_your_code import changes, cli, overview, teach
+from meet_your_code.server import OverviewServer, read_changes
 from meet_your_code.state import PlanError
 
 GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
@@ -215,6 +215,18 @@ class ChangesServerTest(MergeCase):
         self.assertEqual(found["deleted"], ["old.py"])
         self.assertEqual(found["uncharted"], [], "a README change in no part has nothing to teach")
 
+    def test_a_part_charted_before_is_asked_what_changed_and_a_new_one_what_it_is_for(self):
+        """#9492: the merge question is about the changed function when the part was there before the merge."""
+        found = json.loads(self.get(self.serve(self.snap), f"/changes.json?from={self.start}&to={self.end}")[1])
+        asked = {p["name"]: p.get("question") for p in found["parts"]}
+        self.assertEqual(asked["alpha"], "This merge changed main in alpha.py. What does main do differently now?")
+        (self.root / "gamma.py").write_text('def run():\n    return 3\n\n\nif __name__ == "__main__":\n    run()\n')
+        later = commit(self.root, "feat: A new script")
+        payload = overview.build(self.root)
+        found = read_changes(changes.snapshot(self.root), payload, teach.from_overview(payload), self.end, later)
+        self.assertEqual([(p["name"], p.get("question")) for p in found["parts"]], [("gamma", None)],
+                         "every file of gamma is new, so its lesson asks what it is for")
+
     def test_a_failure_reading_changes_outside_the_parts_is_said_and_the_parts_still_show(self):
         server = self.serve(self.snap)
         with mock.patch("meet_your_code.worth.classify", side_effect=PlanError("git diff did not answer in 10 s")):
@@ -224,7 +236,7 @@ class ChangesServerTest(MergeCase):
         self.assertEqual(len(found["parts"]), 4)
         self.assertNotIn("uncharted", found)
         self.assertEqual(found["uncharted_error"],
-                         "Could not read what changed outside the charted parts: git diff did not answer in 10 s")
+                         "Could not read what changed inside the code: git diff did not answer in 10 s")
 
     def test_a_bad_range_is_a_400_with_the_reason(self):
         server = self.serve(self.snap)

@@ -36,6 +36,7 @@ import {
   renderLearning,
   LOGGED_NOTE,
   mergeLesson,
+  isRequest,
   noteTaught,
   postLessonLog,
   renderChanges,
@@ -359,20 +360,21 @@ test("explain cycles five angles with one button and teach-back sends the user's
 test("offline teach-back never shows a verdict; a model's verdict names who judged it", () => {
   const at = (text, where) => ({ text, where });
   // Even a result that (wrongly) carries `right` or `wrong` items offline never shows them as judged.
-  const offline = renderCheck({ verdict: "not_checked", what_the_code_does: "x", right: [at("R", "line 1 of r.py")],
-                                named: [at("F", "line 2 of f.py")], wrong: [at("W", "line 3 of w.py")],
-                                missed: [at("G", "line 4 of g.py")], not_found: [at("You wrote X_KEY, but …", "")] });
+  const offline = renderCheck({ verdict: "not_checked", what_the_code_does: "demo is a command.", right: [at("R", "line 1 of r.py")],
+                                named: [{ ...at("F", "line 2 of f.py"), point: "F, in f.py." }], wrong: [at("W", "line 3 of w.py")],
+                                missed: [{ ...at("G", "line 4 of g.py"), point: "G, in g.py." }], not_found: [at("You wrote X_KEY, but …", "")] });
   assert.match(offline, /can't tell whether your explanation is right/);
+  assert.equal(offline.split("can't tell").length - 1, 1, "said once");
   assert.doesNotMatch(offline, /got these right|got these wrong|judged|correct|Spot on|>R<|>W</i);
-  assert.ok(offline.includes("You named these. Check you said what the code does:") && offline.includes("You missed these:"));
+  // #9492: it opens with what the part does, then plain points naming the place in words, never bare line numbers.
+  assert.ok(offline.indexOf("demo is a command.") < offline.indexOf("You named these"));
+  assert.ok(offline.includes("<li>F, in f.py.</li>") && offline.includes("Your answer didn&#39;t mention:") && offline.includes("<li>G, in g.py.</li>"));
   assert.ok(offline.includes("Not found in your code:") && offline.includes("You wrote X_KEY"));
-  for (const where of ["line 2 of f.py", "line 4 of g.py"]) {
-    assert.ok(offline.includes(`<span class="ov-where">${where}</span>`), where);
-  }
-  // Every fact is checked; a long list shows the first eight and counts the rest.
+  assert.doesNotMatch(offline, /lines? \d+ of/);
+  // At most three points the answer left out; no count of the rest.
   const long = renderCheck({ verdict: "not_checked", what_the_code_does: "x",
-                             missed: Array.from({ length: 11 }, (_, n) => at(`fact ${n}`, `line ${n + 1} of a.py`)) });
-  assert.ok(long.includes("fact 7") && !long.includes("fact 8") && long.includes("…and 3 more"));
+                             missed: Array.from({ length: 11 }, (_, n) => ({ ...at(`fact ${n}`, `line ${n + 1} of a.py`), point: `fact ${n}.` })) });
+  assert.ok(long.includes("fact 2.") && !long.includes("fact 3.") && !long.includes("more"));
   // An unknown verdict is treated as unchecked, never as a pass.
   assert.match(renderCheck({ verdict: "perfect", what_the_code_does: "x" }), /can't tell/);
   const model = renderCheck({ source: "model", verdict: "needs_review", right: [at("reads A", "line 1 of a.py")],
@@ -1004,6 +1006,43 @@ test("answering posts the words once and shows the coaching the server ran; a re
   again.click({ "data-action": "merge-answer", "data-question": "component:python:demo" });
   await new Promise((r) => setTimeout(r, 0));
   assert.ok(question(again.root.innerHTML).includes("<strong>Skipped</strong>"));
+});
+
+// #9492: a request typed in the answer box is not an answer; a part charted before asks about what changed in it.
+test("a request in the merge answer box opens the part's walk and logs nothing", async () => {
+  for (const text of ["teach me how the code works", "Explain it", "show me the code", "How does it work", "what does main do", "is it the command?"]) {
+    assert.ok(isRequest(text), text);
+  }
+  for (const text of ["demo runs the helper", "It explains the plan as a chart.", "main shows how the code works"]) {
+    assert.equal(isRequest(text), false, text);
+  }
+  const data = samplePythonData();
+  const fields = { merge_answer: "teach me how the code works" };
+  const { root, click } = formRoot(fields);
+  const logged = [];
+  createApp(root, data, lessonTeach(), async () => ({}), { get: () => "vibe", set() {} }, mergeChanges(), async (body) => (logged.push(body), {}));
+  click({ "data-action": "merge-answer", "data-question": "component:python:demo" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(logged, [], "nothing logged as an answer");
+  assert.ok(root.innerHTML.includes("ov-component-lesson") && root.innerHTML.includes("It starts at run()"), "the walk is open");
+  assert.equal(root.innerHTML.includes("ov-merge-question"), false);
+  click({ "data-action": "back" });
+  assert.ok(question(root.innerHTML).includes('data-action="merge-answer"'), "the question still waits");
+  // A request about a part the page cannot open is still never logged.
+  const lost = formRoot({ merge_answer: "explain this" });
+  createApp(lost.root, data, lessonTeach(), async () => ({}), { get: () => "vibe", set() {} },
+            mergeChanges({ parts: [{ kind: "component", language: "python", name: "demo", files: [] }] }), async (body) => (logged.push(body), {}));
+  lost.click({ "data-action": "merge-answer", "data-question": "component:python:gone" });
+  assert.deepEqual(logged, []);
+  assert.ok(lost.root.innerHTML.includes("that reads as a question, not an answer"));
+  // The server's question about what changed replaces the lesson's own.
+  const asked = "This merge changed run in cli.py: it no longer uses OLD_PLAN. What does run do differently now?";
+  const [demo, util] = sampleChanges().parts;
+  const changes = mergeChanges({ parts: [{ ...demo, question: asked }, util] });
+  assert.equal(mergeLesson(changes, lessonTeach()).question, asked);
+  assert.equal(mergeLesson(changes, lessonTeach()).id, "component:python:demo");
+  const page = renderOverview(data, initialState(data), lessonTeach(), new Set(), {}, changes);
+  assert.ok(question(page).includes(`“${asked}”`));
 });
 
 test("postLessonLog keeps the server's fields on a refusal", async () => {
@@ -1746,8 +1785,9 @@ test("meet-your-code DIR shows the questions you'll be asked, and one lights its
     const said = await check.innerText();
     assert.ok(said.includes("can't tell whether your explanation is right"), said);
     assert.doesNotMatch(said, /got these right|Spot on|correct/i);
-    // #9297: what the answer named is tied to the lines the parser found it on.
-    assert.match(await check.locator(".ov-where").first().innerText(), /^lines? \d+(-\d+)? of run\.py$/);
+    // #9297, #9492: what the answer named is tied to the place the parser found it, said in words.
+    assert.match(said, /, in run\.py\./);
+    assert.doesNotMatch(said, /lines? \d+/);
     await page.locator('[data-action="back"]').click();
     assert.equal(await page.locator('[data-question="secrets"]').getAttribute("aria-pressed"), "false");
     await page.locator('[data-action="set-mode"][data-mode="pro"]').click();
@@ -1958,7 +1998,8 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
       await merge.waitFor();
       // The merge's one question: answered at phone width (coached offline), then read back from the log at laptop width.
       const asked = merge.locator(".ov-merge-question");
-      assert.equal(await asked.locator(".ov-merge-q").innerText(), "“What is a for?”");
+      // a was charted before the merge, so the question is about what changed in it (#9492).
+      assert.equal(await asked.locator(".ov-merge-q").innerText(), "“This merge changed main in a.py. What does main do differently now?”");
       if (width === 375) {
         await asked.locator("textarea").fill("a returns three when run");
         await asked.locator('[data-action="merge-answer"]').click();
@@ -2003,6 +2044,80 @@ test("meet-your-code DIR?from&to opens on what the merge changed, at phone and l
     const lines = readFileSync(join(home, "learning-log.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
     assert.deepEqual(lines.map((l) => [l.outcome, l.from, l.to, l.question_id, l.answer]), [["answered", from, to, "component:python:a", "a returns three when run"]], "one answer, one line");
     assert.equal(typeof lines[0].coaching.missed, "number");
+  } finally {
+    run.kill();
+    await browser?.close();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// #9492, replaying PR #105 of this repository: a merge that only dropped an old default plan path from cli.py's main.
+// The question asks about that change, not "What is cli for?"; a request typed in the box opens the walk and is not
+// logged; a real answer is met with what the part does and at most three plain points.
+test("a merge that dropped the old default plan asks about it, and 'teach me' opens the walk", { timeout: 60_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "myc-pr105-"));
+  const home = mkdtempSync(join(tmpdir(), "myc-home-"));
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", MEET_YOUR_CODE_HOME: home };
+  delete env.MEET_YOUR_CODE_MODEL;
+  const git = (...args) => execFileSync("git", args, { cwd: dir, env }).toString().trim();
+  const commit = (message) => (git("add", "-A"), git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message), git("rev-parse", "HEAD"));
+  const cli = (fallback) =>
+    'from pathlib import Path\n\nDEFAULT_PLAN = Path("meet-your-code/plan.json")\n' +
+    (fallback ? 'OLD_DEFAULT_PLAN = Path("asbuilt/plan.json")\n' : "") +
+    "\n\ndef main(plan=DEFAULT_PLAN):\n" +
+    (fallback ? "    if plan == DEFAULT_PLAN and not DEFAULT_PLAN.exists() and OLD_DEFAULT_PLAN.exists():\n        plan = OLD_DEFAULT_PLAN\n" : "") +
+    '    return plan.read_text()\n\n\nif __name__ == "__main__":\n    main()\n';
+  git("init", "-q");
+  writeFileSync(join(dir, "cli.py"), cli(true));
+  const from = commit("first");
+  writeFileSync(join(dir, "cli.py"), cli(false));
+  const to = commit("fix: Drop the As-Built name fallbacks");
+  const run = spawn("uv", ["run", "-q", "meet-your-code", dir, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"], signal: t.signal, env });
+  const address = new Promise((resolve, reject) => {
+    let out = "";
+    run.stdout.on("data", (part) => {
+      out += part;
+      const found = out.match(/http:\/\/127\.0\.0\.1:\d+\//);
+      if (found) resolve(found[0]);
+    });
+    run.on("exit", (code) => reject(new Error(`meet-your-code exited ${code} before printing its address`)));
+  });
+  address.catch(() => {});
+  let browser;
+  try {
+    browser = await chromium.launch({ args: ["--use-mock-keychain"] });
+    const page = await browser.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.goto(`${await address}?from=${from}&to=${to}`);
+    const asked = page.locator(".ov-merge-question");
+    await asked.waitFor();
+    const question = "“This merge changed main in cli.py: it no longer uses DEFAULT_PLAN.exists and OLD_DEFAULT_PLAN. What does main do differently now?”";
+    assert.equal(await asked.locator(".ov-merge-q").innerText(), question);
+    // A request is not an answer: it opens the part's walk, and nothing is logged.
+    await asked.locator("textarea").fill("teach me how the code works");
+    await asked.locator('[data-action="merge-answer"]').click();
+    const lesson = page.locator(".ov-component-lesson");
+    await lesson.waitFor();
+    assert.match(await lesson.locator(".ov-walk-steps li").first().innerText(), /^It starts at main\(\)/);
+    assert.equal(readdirSync(home).includes("learning-log.jsonl"), false, "nothing logged as an answer");
+    // Back on the first screen the question still waits, its box empty.
+    await page.locator('[data-action="back"]').click();
+    await asked.waitFor();
+    assert.equal(await asked.locator("textarea").inputValue(), "");
+    await asked.locator("textarea").fill("main reads the plan file it is given");
+    await asked.locator('[data-action="merge-answer"]').click();
+    const check = asked.locator(".ov-check");
+    await check.waitFor();
+    const said = await check.innerText();
+    assert.match(said, /^cli is /, "it opens with what the part does");
+    assert.equal(said.split("can't tell").length - 1, 1, "the honesty line, once");
+    assert.ok((await check.locator("li").count()) <= 3);
+    assert.doesNotMatch(said, /lines? \d+|functions and classes in/, "no bare line numbers, no counts");
+    const [line] = readFileSync(join(home, "learning-log.jsonl"), "utf8").trim().split("\n").map((x) => JSON.parse(x));
+    assert.deepEqual([line.outcome, `“${line.question}”`], ["answered", question], "the log holds the question shown");
+    assert.deepEqual(errors, []);
   } finally {
     run.kill();
     await browser?.close();
@@ -2067,7 +2182,7 @@ test("a second change teaches only the new part, after a server restart", { time
     assert.deepEqual(await names(page.locator(".ov-changed[data-action=open-changed]")), ["b"], "only b is new");
     assert.deepEqual(await names(page.locator(".ov-taught")), ["a"], "a is marked, not taught again");
     assert.equal(await page.locator('.ov-taught[data-name="a"] .ov-taught-badge').innerText(), "taught");
-    assert.equal(await page.locator(".ov-merge-q").innerText(), "“What is b for?”");
+    assert.equal(await page.locator(".ov-merge-q").innerText(), "“This merge changed run in b.py. What does run do differently now?”");
     assert.deepEqual(errors, []);
     const lines = readFileSync(join(home, "taught.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
     assert.deepEqual(lines.map((l) => [l.from, l.to, l.parts]), [[first, second, ["component:python:a"]], [first, third, ["component:python:b"]]]);

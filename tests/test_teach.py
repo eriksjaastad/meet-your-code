@@ -492,6 +492,34 @@ class ComponentLessonTest(unittest.TestCase):
         self.assertIn("uses shared helpers in store.py", shop["vibe_summary"])
         self.assertIn("1 function or class uses environment settings (SHOP_DIR)", shop["vibe_summary"])
 
+    def test_what_a_part_does_in_plain_words_has_no_counts_or_lines(self):
+        """#9492: the feedback after an answer opens with these sentences, not the inventory in the summary."""
+        self.assertEqual(
+            teach.plain_summary(self.by_id["component:python:shop"]),
+            "shop is a command: you type it in a terminal to run it. "
+            "One path through it runs from main() to save(), which writes or changes files.",
+        )
+        lone = {**self.by_id["component:python:shop"], "walk": self.by_id["component:python:shop"]["walk"][:1]}
+        self.assertTrue(teach.plain_summary(lone).endswith(" It starts at main()."))
+        self.assertEqual(teach.plain_summary({"vibe_summary": "a and b meet in c."}), "a and b meet in c.", "a pair's own words")
+
+    def test_the_merge_question_asks_about_the_function_that_changed(self):
+        """#9492: a part charted before the merge is asked what changed in it; its walk's function first."""
+        shop = self.by_id["component:python:shop"]
+        main_changed = {"file": "shop/cli.py", "name": "main", "how": "changed", "gone": ["OLD_PLAN", "PLAN.exists"], "added": []}
+        other = {"file": "shop/other.py", "name": "tidy", "how": "changed", "gone": [], "added": []}
+        self.assertEqual(
+            teach.change_question(shop, [other, main_changed]),
+            "This merge changed main in shop/cli.py: it no longer uses OLD_PLAN and PLAN.exists. What does main do differently now?",
+        )
+        # Off the walk: a changed function before a new one, and a class gives way to its changed method.
+        methods = [{"file": "m.py", "name": "fresh", "how": "new"}, {"file": "m.py", "name": "Box", "how": "changed"},
+                   {"file": "m.py", "name": "Box.save", "how": "changed", "gone": [], "added": ["os.replace"]}]
+        self.assertEqual(teach.change_question(shop, methods),
+                         "This merge changed Box.save in m.py: it now uses os.replace. What does Box.save do differently now?")
+        self.assertEqual(teach.change_question(shop, methods[:1]), "This merge added fresh to m.py. What does fresh do?")
+        self.assertEqual(teach.change_question(shop, [other]), "This merge changed tidy in shop/other.py. What does tidy do differently now?")
+
     def test_a_shared_file_is_walked_into_from_a_component_that_uses_it(self):
         store = self.by_id["shared:python:shop/store.py"]
         self.assertEqual(store["used_by"], ["shop", "worker"])
@@ -656,7 +684,12 @@ class ComponentLessonTeacherTest(unittest.TestCase):
         self.assertEqual(named["main() calls load()"], "lines 7-8 of shop/cli.py")
         self.assertEqual(named["its code touches the environment setting SHOP_DIR"], "lines 7-8 of shop/cli.py")
         self.assertIn("load() calls save()", [x["text"] for x in back["missed"]])
-        self.assertEqual(back["what_the_code_does"], self.packet["lessons"][0]["vibe_summary"])
+        # #9492: each as one plain sentence with its place in words, and what the part does without the inventory.
+        points = {x["text"]: x["point"] for x in back["named"]}
+        self.assertEqual(points["main() calls load()"], "main() calls load(), in shop/cli.py.")
+        self.assertEqual(points["its code touches the environment setting SHOP_DIR"],
+                         "Its code touches the environment setting SHOP_DIR, in load() in shop/cli.py.")
+        self.assertEqual(back["what_the_code_does"], teach.plain_summary(self.packet["lessons"][0]))
 
     def test_a_live_model_may_cite_only_the_lesson_boxes(self):
         worker = next(l for l in self.packet["lessons"] if l["id"] == "component:python:worker")

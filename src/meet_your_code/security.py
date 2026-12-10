@@ -446,9 +446,9 @@ def _module_numbers(root):
             if part.type == "attribute":
                 stored.add(part.child_by_field_name("attribute").text.decode())
             inner.extend(part.named_children)
-        if cur.type == "identifier" and cur.text in (b"setattr", b"delattr", b"vars", b"__dict__", b"globals", b"exec"):
-            return _MODULE_NUMBERS.setdefault(key, {})  # a name can change in a way no assignment shows
         stack.extend(cur.named_children)
+    if _rebinds_freely(root):
+        return _MODULE_NUMBERS.setdefault(key, {})  # a name can change in a way no assignment shows
     for node, name in zip(classes, names):
         heads = node.child_by_field_name("superclasses")
         if names.count(name) > 1 or name in elsewhere or (heads is not None and {c.text for c in heads.named_children} - {b"object"}):
@@ -841,9 +841,59 @@ def _rebound_imports(root):
                     star = max(star or 0, cur.start_byte)
             elif cur.type not in ("function_definition", "class_definition", "decorated_definition"):
                 stack.extend(cur.named_children)
+        # globals()['requests'] = ..., exec, setattr or sys.modules[...] can rebind any of them.
+        star = max((s.end_byte for s in imports), default=0) + 1 if _rebinds_freely(root) else star
         found.update(name for stmt in imports if star is not None and stmt.start_byte < star for name in imported(stmt))
+        found.update(_handed_on(root, {name for stmt in imports for name in imported(stmt)}))
         _REBOUND[key] = found
     return found
+
+
+def _handed_on(root, names):
+    """Imported names the file sets an attribute on (`requests.get = fake`) or hands on whole
+    (`mock.patch.object(requests, ...)`, `importlib.reload(requests)`): either can swap a function."""
+    found, stack = set(), [root]
+    while stack:
+        cur = stack.pop()
+        for target in _targets(cur):
+            found.update(_root_name(part) for part in _all(target) if part.type == "attribute")
+        parent = cur.parent
+        named = cur.type == "identifier" and cur.text.decode() in names
+        called = parent is not None and parent.type == "call" and parent.named_children[0] == cur
+        if named and not called and parent.type not in ("dotted_name", "aliased_import", "attribute", "keyword_argument"):
+            found.add(cur.text.decode())
+        stack.extend(cur.named_children)
+    return found & names
+
+
+def _all(node):
+    """`node` and every node under it."""
+    stack, found = [node], []
+    while stack:
+        cur = stack.pop()
+        found.append(cur)
+        stack.extend(cur.named_children)
+    return found
+
+
+_FREE = (b"globals", b"locals", b"vars", b"exec", b"eval", b"setattr", b"delattr", b"__builtins__")
+
+
+def _rebinds_freely(root):
+    """True when the file can rebind a name with no assignment showing it: the builtins globals(),
+    locals(), vars(), exec, eval, setattr, delattr or __builtins__, or any `.__dict__` or
+    `sys.modules`. A method that shares a name (monkeypatch.setattr) is not one."""
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        parent = cur.parent
+        field = parent is not None and parent.type == "attribute" and parent.child_by_field_name("attribute") == cur
+        if cur.type == "identifier" and (cur.text in _FREE and not field or field and cur.text == b"__dict__"):
+            return True
+        if field and cur.text == b"modules" and parent.child_by_field_name("object").text == b"sys":
+            return True
+        stack.extend(cur.named_children)
+    return False
 
 
 def _root_name(fun):

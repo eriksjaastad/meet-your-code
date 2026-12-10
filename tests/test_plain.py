@@ -1104,8 +1104,28 @@ class WaitTest(unittest.TestCase):
         self.assertIsNone(_wait(https, "go()"))  # HTTPSConnection takes timeout by keyword only
         star = "import requests\nfrom fake import *\ndef go(url):\n    return requests.get(url, timeout=5)\n"
         self.assertIsNone(_wait(star, "go()"))
-        rebound = "import requests\ndef swap():\n    global requests\n    requests = Fake()\ndef go(url):\n    return requests.get(url, timeout=5)\n"
-        self.assertIsNone(_wait(rebound, "go()"))
+        for swap in (
+            "    global requests\n    requests = Fake()\n",
+            "    globals()['requests'] = Fake()\n",
+            "    globals().update(requests=Fake())\n",
+            "    sys.modules['requests'] = Fake()\n",
+            "    exec('requests = 1')\n",
+            "    eval('0')\n",
+            "    vars()['requests'] = Fake()\n",
+            "    setattr(sys.modules[__name__], 'requests', Fake())\n",
+            "    __builtins__['requests'] = Fake()\n",
+            "    requests.get = Fake()\n",
+            "    for requests.get in fakes:\n        pass\n",
+            "    mock.patch.object(requests, 'get', Fake())\n",
+            "    importlib.reload(requests)\n",
+        ):
+            rebound = f"import sys\nimport requests\ndef swap():\n{swap}def go(url):\n    return requests.get(url, timeout=5)\n"
+            self.assertIsNone(_wait(rebound, "go()"), swap)
+        aliased = "import sys\nfrom requests import get\ndef swap():\n    globals()['get'] = Fake()\ndef go(url):\n    return get(url, timeout=5)\n"
+        self.assertIsNone(_wait(aliased, "go()"))
+        # A method that only shares a builtin's name rebinds nothing: the wait is still said.
+        same_name = "import requests\ndef t(monkeypatch):\n    monkeypatch.setattr(obj, 'x', 1)\ndef go(url):\n    return requests.get(url, timeout=5)\n"
+        self.assertIn("for 5 seconds", _wait(same_name, "go()"))
         star_first = "from fake import *\nimport requests\ndef go(url):\n    return requests.get(url, timeout=5)\n"
         self.assertIn("for 5 seconds", _wait(star_first, "go()"))
         default = "import requests\ndef go(url, fetch=requests.get):\n    fetch(url)\n    return requests.get(url, timeout=5)\n"

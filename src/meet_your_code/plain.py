@@ -536,7 +536,8 @@ def _failure(story):
 
 def _wait_line(story):
     """The time limit every waiting call written in this box shares, per call, as security.wait
-    proves it. A requests timeout bounds each silence, not the whole download, so it is said so."""
+    reads it from this one file. A requests timeout bounds each silence, not the whole download,
+    so it is said so."""
     if not story.wait:
         return None
     seconds = story.wait["seconds"]
@@ -548,9 +549,10 @@ def _wait_line(story):
         verb = "gives" if len(net) == 1 else "give"
         bits.append(f"{_and(net)} in {story.name} {verb} up when the other side is silent for {count} {unit}")
     if run:
-        verb = "stops" if len(run) == 1 else "stop"
+        # A shell pipeline can outlive the limit when Python cannot kill its children: say only the limit.
+        verb = "sets" if len(run) == 1 else "set"
         where = "" if net else f" in {story.name}"
-        bits.append(f"{_and(run)}{where} {verb} each command that runs longer than {count} {unit}")
+        bits.append(f"{_and(run)}{where} {verb} a limit of {count} {unit} on each command")
     return ", and ".join(bits) + "."
 
 

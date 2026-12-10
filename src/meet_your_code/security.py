@@ -3,7 +3,8 @@ level, is not written here. The sentences are these ones: a model does not rephr
 
 A timeout is mentioned only when this call shows one, or when its absence is proved. Its
 seconds are known only from a number written in the call, or from a module or class constant
-assigned that number once and never rebound, read by Python's scoping rule.
+assigned that number once and never rebound in this file, read by Python's scoping rule. This
+is a per-file proof: another module that patches the constant at run time is not seen.
 A network call is a request. It sends data only when a body, files, or data argument is there,
 and it is outside only when a literal host is public. Argument values other than an
 environment name, a prompt, or a URL host are not shown.
@@ -26,6 +27,7 @@ _DATA = ("post", "put", "patch")  # the second positional argument is the body
 _WAIT_ROOTS = (
     ("requests",), ("httpx",), ("urllib", "request"), ("http", "client"), ("socket",),
     ("subprocess",), ("os", "system"), ("os", "popen"), ("smtplib",), ("imaplib",),
+    ("ssl", "get_server_certificate"),
 )
 _NO_WAIT = {
     ("urllib", "request", "Request"), ("urllib", "request", "build_opener"),
@@ -103,12 +105,10 @@ def _bindings(nodes, read_value, initial=()):
             name = node.child_by_field_name("name")
             if name is not None:
                 ban([name.text.decode()])
-            ban(_found(node, "global_statement"))  # `global X` in a def rebinds X out here
+            # `global X` or `nonlocal X` in a def rebinds X out here.
+            ban([*_found(node, "global_statement"), *_found(node, "nonlocal_statement")])
             return
-        if kind == "as_pattern":  # with ... as X, except ... as X
-            target = next((c for c in node.named_children if c.type == "as_pattern_target"), None)
-            ban(pattern(next(iter(target.named_children), None)) if target is not None else ())
-        if kind in ("delete_statement", "case_pattern"):
+        if kind in ("delete_statement", "case_pattern", "global_statement", "nonlocal_statement", "type_alias_statement"):
             ban(_found(node, "identifier"))
             return
         if kind == "decorated_definition":
@@ -116,28 +116,27 @@ def _bindings(nodes, read_value, initial=()):
             if inner is not None:
                 walk(inner, conditional)
             return
-        if kind == "global_statement":
-            ban(c.text.decode() for c in node.named_children if c.type == "identifier")
-            return
         if kind in ("import_statement", "import_from_statement"):
-            ban(imported(node))
+            star = any(child.type == "wildcard_import" for child in node.named_children)
+            ban(list(found) if star else imported(node))  # `import *` may rebind any name before it
             return
+        targets = _targets(node)
         if kind == "assignment":
-            names = pattern(next(iter(node.named_children), None))
-            value = node.named_children[-1] if len(node.named_children) > 1 else None
-            lit = read_value(value) if not conditional and len(names) == 1 else None
-            if lit is None or names[0] in found:
-                ban(names)
+            value = node
+            while value is not None and value.type == "assignment":
+                value = value.child_by_field_name("right")
+            single = len(targets) == 1 and targets[0].type == "identifier"
+            lit = read_value(value) if single and not conditional else None
+            if lit is None or targets[0].text.decode() in found:
+                ban(name for target in targets for name in _found(target, "identifier"))
             else:
-                found[names[0]] = lit
+                found[targets[0].text.decode()] = lit
+            if value is not None:
+                ban(_found(value, "named_expression"))  # a walrus on the right binds too
             return
+        ban(name for target in targets for name in _found(target, "identifier"))
         if kind == "for_statement":
-            ban(pattern(next(iter(node.named_children), None)))
-            for child in node.named_children:
-                walk(child, True)
-            return
-        if kind in ("augmented_assignment", "named_expression"):
-            ban(pattern(next(iter(node.named_children), None)))
+            conditional = True
         nested = conditional or kind in COND
         for child in node.named_children:
             walk(child, nested)
@@ -147,8 +146,26 @@ def _bindings(nodes, read_value, initial=()):
     return found
 
 
+def _targets(node):
+    """The subtrees this statement binds or deletes: every target of an assignment chain, an
+    augmented assignment, a walrus, a for or comprehension target, a with/except `as`, a del."""
+    kind = node.type
+    if kind == "assignment":
+        found, cur = [], node
+        while cur is not None and cur.type == "assignment":
+            left = cur.child_by_field_name("left")
+            found += [left] if left is not None else []
+            cur = cur.child_by_field_name("right")
+        return found
+    field = {"augmented_assignment": "left", "for_statement": "left", "for_in_clause": "left", "named_expression": "name"}.get(kind)
+    if field is not None:
+        target = node.child_by_field_name(field)
+        return [target] if target is not None else []
+    return [node] if kind in ("as_pattern_target", "delete_statement") else []
+
+
 def _found(node, kind):
-    """Names under `node`: each identifier, or each name a `global_statement` declares."""
+    """Names under `node`: each identifier, or each name a `global` or `nonlocal` statement declares."""
     stack, names = [node], []
     while stack:
         cur = stack.pop()
@@ -175,14 +192,9 @@ def constants(nodes):
 _LOCAL_BINDINGS: dict = {}
 
 
-def _local_value(node):
-    """A string or a number literal: what a function's own constant can hold."""
-    lit = string_literal(node)
-    return lit if lit else _number(node)
-
-
 def _fn_local(fn):
-    """Map every name bound inside function `fn` to its single unconditional literal, or None."""
+    """Map every name bound inside function `fn` to its single unconditional string literal, or
+    None. A local number is not read: a call above its assignment would see no value at all."""
     key = fn.text
     local = _LOCAL_BINDINGS.get(key)
     if local is None:
@@ -191,13 +203,13 @@ def _fn_local(fn):
         head = fn.child_by_field_name("parameters")
         params = [name for child in (head.named_children if head is not None else ()) if (name := one_name(child))]
         body = fn.child_by_field_name("body")
-        local = _bindings(body.named_children if body is not None else (), _local_value, initial=params)
+        local = _bindings(body.named_children if body is not None else (), string_literal, initial=params)
         _LOCAL_BINDINGS[key] = local
     return local
 
 
 def _fn_constants(fn, outer):
-    """outer, minus every name this function binds, plus one direct assignment of a literal."""
+    """outer, minus every name this function binds, plus one direct assignment of a string."""
     local = _fn_local(fn)
     kept = {name: text for name, text in outer.items() if name not in local}
     kept.update({name: text for name, text in local.items() if text is not None})
@@ -404,7 +416,7 @@ def _seconds(node, local):
         value = holder.get(attr.text.decode()) if isinstance(holder, dict) and attr is not None else None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value if 0 < value < float("inf") else None
+    return value if 0 < value <= 86_400 else None  # more than a day is not a wait worth a sentence
 
 
 _MODULE_NUMBERS: dict = {}
@@ -428,21 +440,19 @@ def _module_numbers(root):
     stored, stack = set(), [root]
     while stack:
         cur = stack.pop()
-        if cur.type in ("assignment", "augmented_assignment", "delete_statement"):
-            target = cur if cur.type == "delete_statement" else next(iter(cur.named_children), None)
-            inner = [target] if target is not None else []
-            while inner:
-                part = inner.pop()
-                if part.type == "attribute":
-                    stored.add(part.child_by_field_name("attribute").text.decode())
-                inner.extend(part.named_children)
-        if cur.type == "identifier" and cur.text in (b"setattr", b"delattr"):
-            return _MODULE_NUMBERS.setdefault(key, known)
+        inner = _targets(cur)
+        while inner:
+            part = inner.pop()
+            if part.type == "attribute":
+                stored.add(part.child_by_field_name("attribute").text.decode())
+            inner.extend(part.named_children)
+        if cur.type == "identifier" and cur.text in (b"setattr", b"delattr", b"vars", b"__dict__", b"globals", b"exec"):
+            return _MODULE_NUMBERS.setdefault(key, {})  # a name can change in a way no assignment shows
         stack.extend(cur.named_children)
     for node, name in zip(classes, names):
         heads = node.child_by_field_name("superclasses")
-        if names.count(name) > 1 or name in elsewhere or (heads is not None and "keyword_argument" in {c.type for c in heads.named_children}):
-            continue  # rebound, or a metaclass that may answer for the class
+        if names.count(name) > 1 or name in elsewhere or (heads is not None and {c.text for c in heads.named_children} - {b"object"}):
+            continue  # rebound, or a base (Enum, NamedTuple, a metaclass) that may turn T = 9 into something else
         body = node.child_by_field_name("body")
         found = assigned(body.named_children if body is not None else [])
         known[name] = {attr: value for attr, value in found.items() if isinstance(value, (int, float)) and attr not in stored}
@@ -567,14 +577,65 @@ def _on_wait(cur, scope, local, box):
         base = _extended(next(iter(obj.named_children), None), scope) if obj is not None and obj.type == "call" else None
         if base is not None and _has_timeout(base) and attr.text.decode() not in _RESET:
             return
-    box["waits"].append({"way": way, "seconds": seconds, "at": _label(fun) or "call"})
+    # A bare name may be an alias (`from urllib.request import urlopen as u`): name the real one.
+    shown = ".".join(path) if fun.type == "identifier" else _label(fun) or "call"
+    box["waits"].append({"way": way, "seconds": seconds, "at": shown})
+
+
+_ALIAS = object()  # in a box's names: a module name bound to a wait function or module, such as get = requests.get
+
+
+def _wait_ref(cur, scope):
+    """True when `cur` names a function or module that can wait without calling it here:
+    map(requests.get, us), g = requests.get, getattr(requests, "get"). It may then be called
+    with any timeout. A class or constant (PIPE, TimeoutExpired, Session) is not one."""
+    parent = cur.parent
+    if cur.type not in ("identifier", "attribute") or parent is None or parent.type == "attribute":
+        return False  # part of a longer name, which is checked as a whole
+    if parent.type == "call" and parent.named_children[0] == cur:
+        return False  # the callee: _on_wait reads the call
+    if parent.type == "keyword_argument" and parent.child_by_field_name("name") == cur:
+        return False
+    path = resolve(cur, scope)
+    if path is None or not _waits_alone(path) or path[-1] in ("timeout", "error", "gaierror", "herror"):
+        return False
+    return not path[-1][:1].isupper() or _has_timeout(path) or path[-1] == "Popen"
+
+
+def _on_ref(cur, scope, local, box):
+    """Record a wait of unknown length for a wait function named here but not called, or for a
+    call or mention of a module name bound to one (`get = requests.get`, then `get(u)`)."""
+    parent = cur.parent
+    field = parent is not None and parent.type == "attribute" and parent.child_by_field_name("attribute") == cur
+    if cur.type == "identifier" and not field and local.get(cur.text.decode()) is _ALIAS or _wait_ref(cur, scope):
+        box["waits"].append({"way": "network", "seconds": None, "at": cur.text.decode()})
+
+
+def _module_aliases(root, scope):
+    """{name: _ALIAS} for each module name an assignment binds to an expression that names a wait
+    function or module without calling it."""
+    found, stack = {}, list(root.named_children)
+    while stack:
+        cur = stack.pop()
+        if cur.type in ("function_definition", "class_definition", "decorated_definition"):
+            continue
+        for target in _targets(cur) if cur.type == "assignment" else ():
+            value = cur.child_by_field_name("right")
+            refs, inner = False, [value] if value is not None else []
+            while inner and not refs:
+                part = inner.pop()
+                refs = _wait_ref(part, scope)
+                inner.extend(part.named_children)
+            found.update(dict.fromkeys(_found(target, "identifier"), _ALIAS) if refs else {})
+        stack.extend(cur.named_children)
+    return found
 
 
 def facts(node, module, consts=None, waits=None):  # noqa: C901  48 on main and still 48; splitting the walker is its own refactor
     """What this box itself proves about env, input, and calls out. [] when nothing here does.
     Given a list as `waits`, it also gets one {"way", "seconds", "at"} for each call written here
     that can wait; seconds is None when the call does not pass a timeout this file proves."""
-    outer, box = _outer(node, consts), _new_box(waits)
+    outer, box = _outer(node, module, consts), _new_box(waits)
     found, claimed = [], []
 
     def inside(cur):
@@ -684,6 +745,7 @@ def facts(node, module, consts=None, waits=None):  # noqa: C901  48 on main and 
         if cur.type in ("import_statement", "import_from_statement"):
             return
         if cur.type == "function_definition":
+            _defaults_refs(cur, scope, local, box)
             inner = layer(cur, scope)
             body = cur.child_by_field_name("body")
             for child in body.children if body is not None else ():
@@ -701,6 +763,7 @@ def facts(node, module, consts=None, waits=None):  # noqa: C901  48 on main and 
                 if target.type == "subscript":
                     on_subscript(target, scope, local, "remove")
             return
+        _on_ref(cur, scope, local, box)
         if cur.type == "call":
             on_call(cur, scope, local)
             _on_wait(cur, scope, local, box)
@@ -729,12 +792,23 @@ def facts(node, module, consts=None, waits=None):  # noqa: C901  48 on main and 
     return found
 
 
-def _outer(node, consts):
-    """The names a box sees from its module: number constants and class constants, then `consts`."""
+def _outer(node, module, consts):
+    """The names a box sees from its module: number and class constants, names bound to a wait
+    function, then `consts`."""
     root = node
     while root.parent is not None:
         root = root.parent
-    return {**_module_numbers(root), **(consts or {})}
+    return {**_module_numbers(root), **_module_aliases(root, module or {}), **(consts or {})}
+
+
+def _defaults_refs(fn, scope, local, box):
+    """A parameter default runs in the scope around the def: `def f(get=requests.get)`."""
+    stack = [fn.child_by_field_name("parameters")]
+    while stack:
+        cur = stack.pop()
+        if cur is not None:
+            _on_ref(cur, scope, local, box)
+            stack.extend(cur.named_children)
 
 
 def _new_box(waits):
@@ -768,8 +842,9 @@ def _class_children(cls, local):
 
 def wait(node, module, consts=None):
     """{"seconds", "network", "command"} when every call written in this box that can wait passes
-    one timeout this file proves, else None. network and command list those calls' names, so a
-    sentence names the calls it speaks of: a library this file cannot see may wait too."""
+    one timeout this file shows (a per-file proof), else None. network and command list those
+    calls' names, so a sentence names the calls it speaks of: a library this file cannot see
+    may wait too. A function named but not called here counts as a wait of unknown length."""
     waits = []
     facts(node, module, consts, waits)
     seconds = {item["seconds"] for item in waits}
@@ -790,7 +865,8 @@ def _only_receiver(node, name):
         cur = stack.pop()
         if cur.type == "identifier" and cur.text.decode() == name:
             parent = cur.parent
-            if not (parent is not None and parent.type == "attribute" and parent.child_by_field_name("object") == cur):
+            read = parent is not None and parent.type == "attribute" and parent.child_by_field_name("object") == cur
+            if not read or _is_target(parent):  # `s.timeout = None` changes the connection
                 bare += 1
         stack.extend(cur.named_children)
     return bare == 1

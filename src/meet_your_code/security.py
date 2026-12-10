@@ -850,18 +850,22 @@ def _rebound_imports(root):
 
 
 def _handed_on(root, names):
-    """Imported names the file sets an attribute on (`requests.get = fake`) or hands on whole
+    """Imported names the file sets an attribute on (`requests.get = fake`), sets as an attribute
+    (`__main__.requests = fake`), or hands on whole
     (`mock.patch.object(requests, ...)`, `importlib.reload(requests)`): either can swap a function."""
     found, stack = set(), [root]
     while stack:
         cur = stack.pop()
         for target in _targets(cur):
-            found.update(_root_name(part) for part in _all(target) if part.type == "attribute")
+            # requests.get = x, and any_module.requests = x (__main__, inspect.getmodule(f)).
+            found.update(part.text.decode() for part in _all(target) if part.type == "identifier")
         parent = cur.parent
         named = cur.type == "identifier" and cur.text.decode() in names
         called = parent is not None and parent.type == "call" and parent.named_children[0] == cur
         if named and not called and parent.type not in ("dotted_name", "aliased_import", "attribute", "keyword_argument"):
             found.add(cur.text.decode())
+        elif named and parent.type == "attribute" and parent.child_by_field_name("attribute") == cur and parent.parent.type == "argument_list":
+            found.add(cur.text.decode())  # the module reached through another: patch.object(pt.requests, 'get')
         stack.extend(cur.named_children)
     return found & names
 
@@ -876,13 +880,21 @@ def _all(node):
     return found
 
 
-_FREE = (b"globals", b"locals", b"vars", b"exec", b"eval", b"setattr", b"delattr", b"__builtins__")
+# Other routes to a module's names, as a bare name or an attribute: a frame's or function's
+# globals, an import by string, unittest.mock, and the main module itself.
+_REACH = (b"f_globals", b"f_locals", b"__globals__", b"import_module", b"__import__", b"__main__", b"mock")
+# A bare `patch` is unittest.mock's (`from unittest.mock import patch`), patching by string target.
+_FREE = (b"globals", b"locals", b"vars", b"exec", b"eval", b"setattr", b"delattr", b"__builtins__", b"patch") + _REACH
+_BY_STRING = (b"setattr", b"delattr", b"setitem", b"delitem")
 
 
 def _rebinds_freely(root):
     """True when the file can rebind a name with no assignment showing it: the builtins globals(),
-    locals(), vars(), exec, eval, setattr, delattr or __builtins__, or any `.__dict__` or
-    `sys.modules`. A method that shares a name (monkeypatch.setattr) is not one."""
+    locals(), vars(), exec, eval, setattr, delattr or __builtins__, a frame's f_globals, a
+    function's __globals__, import_module or __import__, anything named mock or patch, any
+    `__main__`, any `.__dict__` or `sys.modules`, or `sys` or `modules` under another name.
+    A method that shares a name (monkeypatch.setattr(obj, ...)) is not one unless its first
+    argument is a string target, and an HTTP method (requests.patch) is not a mock patch."""
     stack = [root]
     while stack:
         cur = stack.pop()
@@ -890,10 +902,52 @@ def _rebinds_freely(root):
         field = parent is not None and parent.type == "attribute" and parent.child_by_field_name("attribute") == cur
         if cur.type == "identifier" and (cur.text in _FREE and not field or field and cur.text == b"__dict__"):
             return True
+        if field and cur.text in _REACH:
+            return True  # sys._getframe().f_globals, importlib.import_module, unittest.mock
+        if field and cur.text in _BY_STRING and _string_target(parent):
+            return True  # monkeypatch.setattr('mod.requests.get', fake)
+        if field and cur.text == b"patch" and parent.child_by_field_name("object").text.endswith(b"mocker"):
+            return True  # mocker.patch('mod.requests.get'), but not requests.patch(url)
         if field and cur.text == b"modules" and parent.child_by_field_name("object").text == b"sys":
+            return True
+        if cur.type == "identifier" and cur.text in (b"sys", b"modules") and _sys_elsewhere(cur):
             return True
         stack.extend(cur.named_children)
     return False
+
+
+def _string_target(attribute):
+    """True when this method is called with a string first argument."""
+    call = attribute.parent
+    args = call.child_by_field_name("arguments") if call is not None and call.type == "call" else None
+    first = args.named_children[0] if args is not None and args.named_children else None
+    return first is not None and first.type in ("string", "concatenated_string")
+
+
+def _sys_elsewhere(cur):
+    """True when `sys` is bound or passed under another name (`import sys as s`, `s = sys`,
+    `getattr(sys, 'modules')`), or `modules` is taken out of it (`from sys import modules`, or *)."""
+    parent = cur.parent
+    if cur.text == b"modules":
+        stmt = parent.parent if parent is not None and parent.type == "dotted_name" else None
+        stmt = stmt.parent if stmt is not None and stmt.type == "aliased_import" else stmt
+        if stmt is None or stmt.type != "import_from_statement":
+            return False
+        module = stmt.child_by_field_name("module_name")
+        return module is not None and module.text == b"sys" and parent != module
+    if parent is None:
+        return False
+    if parent.type == "attribute":
+        return parent.child_by_field_name("object") != cur
+    if parent.type == "dotted_name":
+        stmt = parent.parent
+        if stmt is not None and stmt.type == "import_statement" and parent.text == b"sys":
+            return False  # a plain `import sys`
+        if stmt is not None and stmt.type == "import_from_statement" and stmt.child_by_field_name("module_name") == parent:
+            # from sys import argv; `from sys import modules` is caught at `modules`, and * brings it too.
+            return any(child.type == "wildcard_import" for child in stmt.named_children)
+        return True
+    return True
 
 
 def _root_name(fun):

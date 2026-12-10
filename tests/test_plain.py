@@ -1118,6 +1118,26 @@ class WaitTest(unittest.TestCase):
             "    for requests.get in fakes:\n        pass\n",
             "    mock.patch.object(requests, 'get', Fake())\n",
             "    importlib.reload(requests)\n",
+            # A string-target patch in the same file.
+            "    mock.patch('mod.requests.get').start()\n",
+            "    mock.patch.dict('sys.modules', {'requests': Fake()}).start()\n",
+            "    patch('mod.requests.get').start()\n",
+            "    mocker.patch('mod.requests.get')\n",
+            "    monkeypatch.setattr('mod.requests.get', Fake())\n",
+            # Reaching the module without naming the swapped name.
+            "    sys._getframe().f_globals['requests'] = Fake()\n",
+            "    swap.__globals__['requests'] = Fake()\n",
+            "    importlib.import_module('requests').get = Fake()\n",
+            "    __import__('requests').get = Fake()\n",
+            "    import __main__\n    __main__.requests = Fake()\n",
+            "    inspect.getmodule(swap).requests = Fake()\n",
+            "    monkeypatch.setattr(pt.requests, 'get', Fake())\n",
+            # sys or sys.modules under another name.
+            "    import sys as s\n    s.modules['requests'] = Fake()\n",
+            "    from sys import modules\n    modules['requests'] = Fake()\n",
+            "    from sys import modules as m\n    m['requests'] = Fake()\n",
+            "    s = sys\n    s.modules['requests'] = Fake()\n",
+            "    m = sys.modules\n    m['requests'] = Fake()\n",
         ):
             rebound = f"import sys\nimport requests\ndef swap():\n{swap}def go(url):\n    return requests.get(url, timeout=5)\n"
             self.assertIsNone(_wait(rebound, "go()"), swap)
@@ -1126,6 +1146,9 @@ class WaitTest(unittest.TestCase):
         # A method that only shares a builtin's name rebinds nothing: the wait is still said.
         same_name = "import requests\ndef t(monkeypatch):\n    monkeypatch.setattr(obj, 'x', 1)\ndef go(url):\n    return requests.get(url, timeout=5)\n"
         self.assertIn("for 5 seconds", _wait(same_name, "go()"))
+        # Ordinary uses of sys, the main guard and an HTTP PATCH are not routes to a swap.
+        plain_sys = "import sys\nfrom sys import argv\nimport requests\ndef go(url):\n    print(argv, isinstance(url, requests.Response), file=sys.stderr)\n    return requests.patch(url, timeout=5)\nif __name__ == '__main__':\n    go(argv[1])\n"
+        self.assertIn("for 5 seconds", _wait(plain_sys, "go()"))
         star_first = "from fake import *\nimport requests\ndef go(url):\n    return requests.get(url, timeout=5)\n"
         self.assertIn("for 5 seconds", _wait(star_first, "go()"))
         default = "import requests\ndef go(url, fetch=requests.get):\n    fetch(url)\n    return requests.get(url, timeout=5)\n"

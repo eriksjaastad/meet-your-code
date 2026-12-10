@@ -1100,6 +1100,14 @@ class WaitTest(unittest.TestCase):
         ):
             source = "import os, subprocess, requests, functools\nget = requests.get\nr = requests.get\ndef go(url, session, pool):\n" + body
             self.assertIsNone(_wait(source, "go()"), body)
+        https = "import http.client\ndef go(h):\n    return http.client.HTTPSConnection(h, 443, 5)\n"
+        self.assertIsNone(_wait(https, "go()"))  # HTTPSConnection takes timeout by keyword only
+        star = "import requests\nfrom fake import *\ndef go(url):\n    return requests.get(url, timeout=5)\n"
+        self.assertIsNone(_wait(star, "go()"))
+        rebound = "import requests\ndef swap():\n    global requests\n    requests = Fake()\ndef go(url):\n    return requests.get(url, timeout=5)\n"
+        self.assertIsNone(_wait(rebound, "go()"))
+        star_first = "from fake import *\nimport requests\ndef go(url):\n    return requests.get(url, timeout=5)\n"
+        self.assertIn("for 5 seconds", _wait(star_first, "go()"))
         default = "import requests\ndef go(url, fetch=requests.get):\n    fetch(url)\n    return requests.get(url, timeout=5)\n"
         self.assertIsNone(_wait(default, "go()"))
         # A class or constant of a wait module is not a wait: the timed call is still said.

@@ -347,8 +347,8 @@ def _timeout_index(path):
         return 1
     if path[:2] == ("urllib", "request") and last in ("urlopen", "open"):
         return 2
-    if path[:2] == ("http", "client") and last in ("HTTPConnection", "HTTPSConnection"):
-        return 2
+    if path == ("http", "client", "HTTPConnection"):
+        return 2  # HTTPSConnection takes timeout by keyword only
     if path == ("smtplib", "SMTP"):
         return 3
     if path == ("imaplib", "IMAP4"):
@@ -569,6 +569,7 @@ def _on_wait(cur, scope, local, box):
     if _has_timeout(path):
         passed = _timeout(cur, fun, path, scope) == "passed"
         seconds = _seconds(_timeout_arg(cur, path), local) if passed else None
+        seconds = None if _root_name(fun) in box["unsafe"] else seconds  # the import may not be the module
         name = _bound_to(cur) if path in _CARRIES else None
         if name is not None:
             box["carried"][name] = None if name in box["carried"] else seconds
@@ -635,7 +636,7 @@ def facts(node, module, consts=None, waits=None):  # noqa: C901  48 on main and 
     """What this box itself proves about env, input, and calls out. [] when nothing here does.
     Given a list as `waits`, it also gets one {"way", "seconds", "at"} for each call written here
     that can wait; seconds is None when the call does not pass a timeout this file proves."""
-    outer, box = _outer(node, module, consts), _new_box(waits)
+    outer, box = _outer(node, module, consts), _new_box(waits, node)
     found, claimed = [], []
 
     def inside(cur):
@@ -811,9 +812,46 @@ def _defaults_refs(fn, scope, local, box):
             stack.extend(cur.named_children)
 
 
-def _new_box(waits):
+def _new_box(waits, node):
     """Where _on_wait records a box's waits: into `waits` when the caller gave a list."""
-    return {"waits": [] if waits is None else waits, "pending": [], "carried": {}}
+    root = node
+    while root.parent is not None:
+        root = root.parent
+    return {"waits": [] if waits is None else waits, "pending": [], "carried": {}, "unsafe": _rebound_imports(root)}
+
+
+_REBOUND: dict = {}
+
+
+def _rebound_imports(root):
+    """Module names an import binds that something else in the file may rebind: a `global` in any
+    def, or a later `import *`. A call through one is not read as the imported module's."""
+    key = root.text
+    found = _REBOUND.get(key)
+    if found is None:
+        if len(_REBOUND) > 2_000:
+            _REBOUND.clear()
+        found = set(_found(root, "global_statement"))
+        stack, imports, star = list(root.named_children), [], None
+        while stack:
+            cur = stack.pop()
+            if cur.type in ("import_statement", "import_from_statement"):
+                imports.append(cur)
+                if any(child.type == "wildcard_import" for child in cur.named_children):
+                    star = max(star or 0, cur.start_byte)
+            elif cur.type not in ("function_definition", "class_definition", "decorated_definition"):
+                stack.extend(cur.named_children)
+        found.update(name for stmt in imports if star is not None and stmt.start_byte < star for name in imported(stmt))
+        _REBOUND[key] = found
+    return found
+
+
+def _root_name(fun):
+    """The identifier a callee starts from: requests for requests.Session().get."""
+    cur = fun
+    while cur is not None and cur.type in ("attribute", "call"):
+        cur = cur.child_by_field_name("object") if cur.type == "attribute" else cur.child_by_field_name("function")
+    return cur.text.decode() if cur is not None and cur.type == "identifier" else None
 
 
 def _settle(box, node):

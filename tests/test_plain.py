@@ -805,7 +805,7 @@ class PlainTest(unittest.TestCase):
         )
         self.assertIn("stops with an error", " ".join(_lines(mutual_cycle, "fail()")))
 
-    def test_plain_notes_never_mention_time_timeouts_or_waits(self):
+    def test_plain_notes_mention_no_time_without_one_proved_timeout(self):
         forbidden = re.compile(
             r"\b(time|times|timed|timeout|timeouts|wait|waits|waiting|second|seconds|minute|minutes|millisecond|milliseconds)\b",
             re.IGNORECASE,
@@ -937,3 +937,124 @@ class PlainTest(unittest.TestCase):
             _lines(inherited, "fail()"),
             ['fail stops with an error that says "from child".'],
         )
+
+
+def _wait(source, label):
+    """The one wait sentence in this box's plain note, or None."""
+    found = [line for line in _lines(source, label) if re.search(r"\bseconds?\b", line)]
+    return found[0] if found else None
+
+
+class WaitTest(unittest.TestCase):
+    """A wait is said only when every call written in the box that can wait shares one proved timeout."""
+
+    def test_one_proved_timeout_is_said_for_the_calls_that_carry_it(self):
+        net = "import requests\ndef fetch(url):\n    return requests.get(url, timeout=5).json()\n"
+        self.assertEqual(_wait(net, "fetch()"), "requests.get in fetch gives up when the other side is silent for 5 seconds.")
+        twice = (
+            "import subprocess\ndef same_twice():\n"
+            '    subprocess.run(["git", "fetch"], timeout=60)\n'
+            '    subprocess.check_output(["git", "status"], timeout=60)\n'
+        )
+        self.assertEqual(
+            _wait(twice, "same_twice()"),
+            "subprocess.run and subprocess.check_output in same_twice stop each command that runs longer than 60 seconds.",
+        )
+        both = "import requests, subprocess\ndef go(url):\n    requests.get(url, timeout=1)\n    subprocess.run(['ls'], timeout=1.0)\n"
+        self.assertEqual(
+            _wait(both, "go()"),
+            "requests.get in go gives up when the other side is silent for 1 second,"
+            " and subprocess.run stops each command that runs longer than 1 second.",
+        )
+
+    def test_whole_number_floats_read_as_whole_numbers(self):
+        base = "import requests\nFLOAT_A = 10.0\ndef go(url):\n    return requests.get(url, timeout={})\n"
+        self.assertIn("for 10 seconds.", _wait(base.format("10.0"), "go()"))
+        self.assertIn("for 10 seconds.", _wait(base.format("FLOAT_A"), "go()"))
+        self.assertIn("for 2.5 seconds.", _wait(base.format("2.5"), "go()"))
+
+    def test_r41_fixtures_say_nothing_false(self):
+        urlopen_mixed = (
+            "from urllib.request import urlopen\nimport requests\n"
+            "def bare_with_timed(url):\n    requests.get(url, timeout=30)\n    return urlopen(url).read()\n"
+        )
+        self.assertIsNone(_wait(urlopen_mixed, "bare_with_timed()"))
+        popen_wait = (
+            "import subprocess\ndef popen_wait():\n"
+            '    p = subprocess.Popen(["make"])\n'
+            '    subprocess.run(["git", "status"], timeout=60)\n'
+            "    return p.wait()\n"
+        )
+        self.assertIsNone(_wait(popen_wait, "popen_wait()"))
+        runner = (
+            "import subprocess\nclass Runner:\n"
+            '    def quick(self):\n        subprocess.run(["git", "status"], timeout=30)\n'
+            '    def long(self):\n        proc = subprocess.Popen(["make"])\n        proc.communicate()\n'
+        )
+        self.assertIsNone(_wait(runner, "Runner"))
+        mail = (
+            "def mail(body):\n    import smtplib\n"
+            '    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:\n'
+            "        smtp.send_message(body)\n"
+        )
+        self.assertEqual(_wait(mail, "mail()"), "smtplib.SMTP_SSL in mail gives up when the other side is silent for 30 seconds.")
+        no_timeout = 'import smtplib, requests\ndef mail(msg):\n    with smtplib.SMTP("h", 587) as s:\n        s.send_message(msg)\n    requests.get("https://e.com", timeout=10)\n'
+        self.assertIsNone(_wait(no_timeout, "mail()"))
+        reset = (
+            "import socket\ndef go():\n"
+            '    s = socket.create_connection(("example.com", 80), timeout=10)\n'
+            "    s.settimeout(None)\n    return s.recv(10)\n"
+        )
+        self.assertIsNone(_wait(reset, "go()"))
+        passed_on = 'import smtplib\ndef go(send):\n    s = smtplib.SMTP("h", 25, timeout=9)\n    send(s)\n    s.sendmail("a", "b", "c")\n'
+        self.assertIsNone(_wait(passed_on, "go()"))
+
+    def test_a_rebound_constant_is_not_read(self):
+        for setup in (
+            "T = 10\nT += 50\n",
+            "T = 10\nT, SPARE = 70, 80\n",
+            "T = 10\nT = 99\n",
+            "T = 10\ndef bump():\n    global T\n    T = 500\n",
+            "if True:\n    T = 12\nelse:\n    T = 999\n",
+            "T = 10\nwith open('x') as T:\n    pass\n",
+            "T = 10\ndel T\n",
+            "from other import T\n",
+        ):
+            source = "import requests\n" + setup + "def go(url):\n    return requests.get(url, timeout=T)\n"
+            self.assertIsNone(_wait(source, "go()"), setup)
+        once = "import requests\nT: int = 40\ndef go(url):\n    return requests.get(url, timeout=T)\n"
+        self.assertIn("for 40 seconds.", _wait(once, "go()"))
+
+    def test_a_name_is_read_by_pythons_scoping_rule(self):
+        shadow = (
+            "import requests\nSHADOW = 15\nclass Client:\n    SHADOW = 45\n    TIMEOUT = 20\n"
+            "    def bare(self, url):\n        return requests.get(url, timeout=SHADOW)\n"
+        )
+        self.assertIn("for 15 seconds.", _wait(shadow, "Client"))
+        via_class = shadow.replace("timeout=SHADOW", "timeout=Client.TIMEOUT")
+        self.assertIn("for 20 seconds.", _wait(via_class, "Client"))
+        self.assertIsNone(_wait(shadow.replace("timeout=SHADOW", "timeout=self.TIMEOUT"), "Client"))
+        self.assertIsNone(_wait(via_class + "Client.TIMEOUT = 5\n", "Client"))
+        rebinds = "import requests\nclass R:\n    T = 20\n    def go(self, url):\n        return requests.get(url, timeout=R.T)\n    T = 90\n"
+        self.assertIsNone(_wait(rebinds, "R"))
+        local = "import requests\nT = 15\ndef go(url, T=3):\n    return requests.get(url, timeout=T)\n"
+        self.assertIsNone(_wait(local, "go()"))
+        comp = "import requests\nT = 15\ndef go(urls, ts):\n    return [requests.get(u, timeout=T) for T in ts]\n"
+        self.assertIsNone(_wait(comp, "go()"))
+        body = "import requests\nT = 15\nclass C:\n    T = 99\n    r = requests.get('https://e.com', timeout=T)\n"
+        self.assertIsNone(_wait(body, "C"))
+
+    def test_an_untraced_or_unproved_wait_says_nothing(self):
+        for body in (
+            "    requests.get(url, timeout=30)\n    requests.get(url, timeout=60)\n",
+            "    requests.get(url, timeout=30)\n    requests.get(url, timeout=None)\n",
+            "    requests.get(url, timeout=30)\n    requests.get(url)\n",
+            "    requests.get(url, timeout=(3, 30))\n",
+            "    requests.get(url, timeout=0)\n",
+            "    requests.get(url, timeout=30)\n    session.post(url)\n",
+            "    s = requests.Session()\n    s.get(url, timeout=5)\n    return s.post(url)\n",
+            "    requests.get(url, timeout=30)\n    subprocess.Popen(['make'])\n",
+            "    requests.get(url, timeout=30)\n    os.system('make')\n",
+        ):
+            source = "import os, subprocess, requests\ndef go(url, session):\n" + body
+            self.assertIsNone(_wait(source, "go()"), body)

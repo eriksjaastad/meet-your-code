@@ -14,6 +14,7 @@ from meet_your_code.security import (
     call_way,
     facts as security_facts,
     string_literal,
+    wait as security_wait,
 )
 
 _NESTED = ("function_definition", "class_definition", "lambda")
@@ -434,6 +435,7 @@ class _Story:
         self.keys = set()
         self.bearer = None
         self.returns = None
+        self.wait = None
 
 
 def _return_line(story):
@@ -532,6 +534,26 @@ def _failure(story):
     return [_finish(line)]
 
 
+def _wait_line(story):
+    """The time limit every waiting call written in this box shares, per call, as security.wait
+    proves it. A requests timeout bounds each silence, not the whole download, so it is said so."""
+    if not story.wait:
+        return None
+    seconds = story.wait["seconds"]
+    count = int(seconds) if float(seconds).is_integer() else seconds  # 10.0 reads as 10
+    unit = "second" if seconds == 1 else "seconds"
+    net, run = story.wait["network"], story.wait["command"]
+    bits = []
+    if net:
+        verb = "gives" if len(net) == 1 else "give"
+        bits.append(f"{_and(net)} in {story.name} {verb} up when the other side is silent for {count} {unit}")
+    if run:
+        verb = "stops" if len(run) == 1 else "stop"
+        where = "" if net else f" in {story.name}"
+        bits.append(f"{_and(run)}{where} {verb} each command that runs longer than {count} {unit}")
+    return ", and ".join(bits) + "."
+
+
 def _sentences(story):
     """Assemble up to three everyday sentences from `story` in priority order."""
     pending = []
@@ -562,6 +584,7 @@ def _sentences(story):
         elif story.exception and not story.returns:
             pending.append(f"{story.name} is an exception.")
     pending.extend(_failure(story))
+    pending.append(_wait_line(story))
     if story.returns and not story.given and not story.choices and not story.otherwise:
         pending.append(_return_line(story))
     return [line for line in pending if line][:3]
@@ -1081,6 +1104,7 @@ def for_box(node, scope, words):
     bound.update(words)
     attrs = {}
     _apply_facts(story, node, scope, words)
+    story.wait = security_wait(node, scope, words)
     for fn in _methods(node):
         _function(fn, layer(fn, scope), words, bound, story, attrs)
     return _sentences(story)

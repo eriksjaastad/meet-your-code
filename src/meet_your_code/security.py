@@ -1,7 +1,9 @@
 """Plain and Expert sentences for facts the parser proved on a box. Working, the middle
 level, is not written here. The sentences are these ones: a model does not rephrase them.
 
-A timeout is mentioned only when this call shows one, or when its absence is proved.
+A timeout is mentioned only when this call shows one, or when its absence is proved. Its
+seconds are known only from a number written in the call, or from a module or class constant
+assigned that number once and never rebound, read by Python's scoping rule.
 A network call is a request. It sends data only when a body, files, or data argument is there,
 and it is outside only when a literal host is public. Argument values other than an
 environment name, a prompt, or a URL host are not shown.
@@ -11,7 +13,7 @@ import ast
 import ipaddress
 from urllib.parse import urlparse
 
-from meet_your_code.built import COND, imported, one_name, pattern
+from meet_your_code.built import COND, _scoped, imported, one_name, pattern
 from meet_your_code.marks import call_arguments, layer, reaches_out, reads_env, resolve
 
 _HTTP = ("request", "get", "post", "put", "patch", "delete", "head", "options", "send")
@@ -19,6 +21,29 @@ _ENV_KEY_OP = ("get", "pop", "setdefault", "getenv")
 _ENV_OP = (*_ENV_KEY_OP, "update", "items", "values", "keys", "copy", "environ")
 _RUN_TIMEOUT = ("run", "call", "check_call", "check_output")  # Popen has no timeout argument
 _DATA = ("post", "put", "patch")  # the second positional argument is the body
+# Modules whose calls can wait on the network or a command. A call into one that is neither
+# known to take a timeout nor known not to wait counts as a wait of unknown length.
+_WAIT_ROOTS = (
+    ("requests",), ("httpx",), ("urllib", "request"), ("http", "client"), ("socket",),
+    ("subprocess",), ("os", "system"), ("os", "popen"), ("smtplib",), ("imaplib",),
+)
+_NO_WAIT = {
+    ("urllib", "request", "Request"), ("urllib", "request", "build_opener"),
+    ("requests", "Session"), ("httpx", "Timeout"), ("socket", "socket"),
+}
+# A connection whose timeout every later method on it keeps, unless settimeout changes it.
+_CARRIES = {
+    ("smtplib", "SMTP"), ("smtplib", "SMTP_SSL"), ("imaplib", "IMAP4"), ("imaplib", "IMAP4_SSL"),
+    ("socket", "create_connection"),
+}
+_RESET = ("settimeout", "setblocking")
+# A method of one of these names, on an object this file cannot trace, may wait with no limit.
+_BLOCKING = (
+    *_HTTP, "stream", "urlopen", "open", "wait", "communicate", "recv", "recv_into", "recvfrom",
+    "accept", "connect", "connect_ex", "sendall", "sendto", "sendmail", "send_message", *_RESET,
+    "login", "starttls", "getresponse",
+)
+_SCOPES = ("lambda", "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression")
 
 
 def string_literal(node):
@@ -33,17 +58,25 @@ def string_literal(node):
     return value if isinstance(value, str) and value else None
 
 
+def _number(node):
+    """The int or float this literal writes, or None. 10j and True are not numbers here."""
+    if node is None or node.type not in ("integer", "float"):
+        return None
+    num = None
+    try:
+        num = int(node.text.decode(), 0) if node.type == "integer" else float(node.text.decode())
+    except ValueError:  # governance: allow-silent SF002: text that is not a plain number literal is not a proven value
+        num = None
+    return num
+
+
 def _assigned_value(node):
-    """One string, one int, or a tuple of strings. None for anything mixed or repeated."""
+    """One string, one number, or a tuple of strings. None for anything mixed or repeated."""
     lit = string_literal(node)
     if lit:
         return lit
-    if node is not None and node.type == "integer":
-        num = None
-        try:
-            num = int(node.text.decode(), 0)
-        except ValueError:  # governance: allow-silent SF002: text that is not an int literal is not a proven value
-            num = None
+    num = _number(node)
+    if num is not None:
         return num
     if node is None or node.type not in ("tuple", "list"):
         return None
@@ -70,6 +103,13 @@ def _bindings(nodes, read_value, initial=()):
             name = node.child_by_field_name("name")
             if name is not None:
                 ban([name.text.decode()])
+            ban(_found(node, "global_statement"))  # `global X` in a def rebinds X out here
+            return
+        if kind == "as_pattern":  # with ... as X, except ... as X
+            target = next((c for c in node.named_children if c.type == "as_pattern_target"), None)
+            ban(pattern(next(iter(target.named_children), None)) if target is not None else ())
+        if kind in ("delete_statement", "case_pattern"):
+            ban(_found(node, "identifier"))
             return
         if kind == "decorated_definition":
             inner = node.child_by_field_name("definition")
@@ -107,8 +147,21 @@ def _bindings(nodes, read_value, initial=()):
     return found
 
 
+def _found(node, kind):
+    """Names under `node`: each identifier, or each name a `global_statement` declares."""
+    stack, names = [node], []
+    while stack:
+        cur = stack.pop()
+        if cur.type == kind:
+            items = [cur] if kind == "identifier" else cur.named_children
+            names.extend(c.text.decode() for c in items if c.type == "identifier")
+        stack.extend(cur.named_children)
+    return names
+
+
 def assigned(nodes):
-    """name -> one top-level string, int, or tuple of strings. A second binding drops it."""
+    """name -> one top-level string, number, or tuple of strings. A second binding, `+=`,
+    unpacking, `as`, `del`, a match capture, or `global` in any def drops it."""
     return {name: value for name, value in _bindings(nodes, _assigned_value).items() if value is not None}
 
 
@@ -122,8 +175,14 @@ def constants(nodes):
 _LOCAL_BINDINGS: dict = {}
 
 
+def _local_value(node):
+    """A string or a number literal: what a function's own constant can hold."""
+    lit = string_literal(node)
+    return lit if lit else _number(node)
+
+
 def _fn_local(fn):
-    """Map every name bound inside function `fn` to its single unconditional string literal, or None."""
+    """Map every name bound inside function `fn` to its single unconditional literal, or None."""
     key = fn.text
     local = _LOCAL_BINDINGS.get(key)
     if local is None:
@@ -132,13 +191,13 @@ def _fn_local(fn):
         head = fn.child_by_field_name("parameters")
         params = [name for child in (head.named_children if head is not None else ()) if (name := one_name(child))]
         body = fn.child_by_field_name("body")
-        local = _bindings(body.named_children if body is not None else (), string_literal, initial=params)
+        local = _bindings(body.named_children if body is not None else (), _local_value, initial=params)
         _LOCAL_BINDINGS[key] = local
     return local
 
 
 def _fn_constants(fn, outer):
-    """outer, minus every name this function binds, plus one direct assignment of a string."""
+    """outer, minus every name this function binds, plus one direct assignment of a literal."""
     local = _fn_local(fn)
     kept = {name: text for name, text in outer.items() if name not in local}
     kept.update({name: text for name, text in local.items() if text is not None})
@@ -197,7 +256,8 @@ def _bound_name(node, local):
         return None
     if node.type == "string":
         return string_literal(node)
-    return local.get(one_name(node) or "")
+    value = local.get(one_name(node) or "")
+    return value if isinstance(value, str) else None
 
 
 def _name_bit(node, found):
@@ -277,7 +337,11 @@ def _timeout_index(path):
         return 2
     if path[:2] == ("http", "client") and last in ("HTTPConnection", "HTTPSConnection"):
         return 2
-    return None
+    if path == ("smtplib", "SMTP"):
+        return 3
+    if path == ("imaplib", "IMAP4"):
+        return 2
+    return None  # SMTP_SSL and IMAP4_SSL moved timeout between Python versions: keyword only
 
 
 def _has_timeout(path):
@@ -293,7 +357,7 @@ def _has_timeout(path):
         return True
     if path[:2] == ("http", "client") and last in ("HTTPConnection", "HTTPSConnection"):
         return True
-    return False
+    return path in _CARRIES
 
 
 def _absence_proves_none(path):
@@ -308,15 +372,82 @@ def _timeout(call, fun, path, scope):
     """passed, none, absent, or None when this call does not prove it."""
     if not _has_timeout(path):
         return None
-    positional, named, splat = call_arguments(call)
-    if "timeout" in named:
-        return "none" if named["timeout"].type == "none" else "passed"
-    index = _timeout_index(path)
-    if index is not None and not splat and len(positional) > index:
-        return "none" if positional[index].type == "none" else "passed"
+    node = _timeout_arg(call, path)
+    if node is not None:
+        return "none" if node.type == "none" else "passed"
+    _positional, _named, splat = call_arguments(call)
     if splat or not _module_call(fun, scope) or not _absence_proves_none(path):
         return None
     return "absent"
+
+
+def _timeout_arg(call, path):
+    """The node this call passes as its timeout, by keyword or by position, or None."""
+    positional, named, splat = call_arguments(call)
+    if "timeout" in named:
+        return named["timeout"]
+    index = _timeout_index(path)
+    if index is not None and not splat and len(positional) > index:
+        return positional[index]
+    return None
+
+
+def _seconds(node, local):
+    """The positive seconds a timeout argument provably is: a number literal, a constant name
+    as `local` reads it, or Class.NAME for a class constant. None for anything else."""
+    value = _number(node)
+    if node is not None and node.type == "identifier":
+        value = local.get(node.text.decode())
+    elif node is not None and node.type == "attribute":
+        obj, attr = node.child_by_field_name("object"), node.child_by_field_name("attribute")
+        holder = local.get(obj.text.decode()) if obj is not None and obj.type == "identifier" else None
+        value = holder.get(attr.text.decode()) if isinstance(holder, dict) and attr is not None else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if 0 < value < float("inf") else None
+
+
+_MODULE_NUMBERS: dict = {}
+
+
+def _module_numbers(root):
+    """name -> number for each module constant, and class name -> {name: number} for a class
+    bound once whose body constants nothing in the file sets through an attribute."""
+    key = root.text
+    known = _MODULE_NUMBERS.get(key)
+    if known is not None:
+        return known
+    if len(_MODULE_NUMBERS) > 2_000:
+        _MODULE_NUMBERS.clear()
+    nodes = list(root.named_children)
+    known = {name: value for name, value in assigned(nodes).items() if isinstance(value, (int, float))}
+    classes = [node for node in nodes if node.type == "class_definition"]
+    elsewhere = set(_bindings([node for node in nodes if node.type != "class_definition"], _assigned_value))
+    elsewhere.update(name for node in classes for name in _found(node, "global_statement"))
+    names = [node.child_by_field_name("name").text.decode() for node in classes]
+    stored, stack = set(), [root]
+    while stack:
+        cur = stack.pop()
+        if cur.type in ("assignment", "augmented_assignment", "delete_statement"):
+            target = cur if cur.type == "delete_statement" else next(iter(cur.named_children), None)
+            inner = [target] if target is not None else []
+            while inner:
+                part = inner.pop()
+                if part.type == "attribute":
+                    stored.add(part.child_by_field_name("attribute").text.decode())
+                inner.extend(part.named_children)
+        if cur.type == "identifier" and cur.text in (b"setattr", b"delattr"):
+            return _MODULE_NUMBERS.setdefault(key, known)
+        stack.extend(cur.named_children)
+    for node, name in zip(classes, names):
+        heads = node.child_by_field_name("superclasses")
+        if names.count(name) > 1 or name in elsewhere or (heads is not None and "keyword_argument" in {c.type for c in heads.named_children}):
+            continue  # rebound, or a metaclass that may answer for the class
+        body = node.child_by_field_name("body")
+        found = assigned(body.named_children if body is not None else [])
+        known[name] = {attr: value for attr, value in found.items() if isinstance(value, (int, float)) and attr not in stored}
+    _MODULE_NUMBERS[key] = known
+    return known
 
 
 def sent_body(call, path):
@@ -390,9 +521,60 @@ def _is_target(node):
     return parent.type == "assignment" and len(kids) >= 2 and node in kids[:-1]
 
 
-def facts(node, module, consts=None):
-    """What this box itself proves about env, input, and calls out. [] when nothing here does."""
-    outer = dict(consts or {})
+def _waits_alone(path):
+    """True when this module call is a wait of its own; Request() or an error class is not."""
+    if path[0] == "builtin" or path in _NO_WAIT or not any(path[: len(root)] == root for root in _WAIT_ROOTS):
+        return False
+    return not (path[-1].endswith(("Error", "Exception", "Warning")) or "exceptions" in path)
+
+
+def _bound_to(call):
+    """The name `x = call(...)` or `with call(...) as x` binds, or None."""
+    parent = call.parent
+    target = None
+    if parent.type == "assignment" and len(parent.named_children) == 2 and parent.named_children[1] == call:
+        target = parent.named_children[0]
+    elif parent.type == "as_pattern":
+        held = next((c for c in parent.named_children if c.type == "as_pattern_target"), None)
+        target = next(iter(held.named_children), None) if held is not None else None
+    return target.text.decode() if target is not None and target.type == "identifier" else None
+
+
+def _on_wait(cur, scope, local, box):
+    """Record in `box` whether this call can wait, and on what timeout. box holds waits, a list of
+    {"way", "seconds", "at"}; pending, untraced methods that may wait; and carried, the timeout
+    a connection bound once to a name keeps."""
+    fun = next(iter(cur.named_children), None)
+    path = _extended(fun, scope)
+    attr = fun.child_by_field_name("attribute") if fun is not None and fun.type == "attribute" else None
+    obj = fun.child_by_field_name("object") if attr is not None else None
+    if path is None:
+        if attr is not None and attr.text.decode() in _BLOCKING:
+            box["pending"].append((obj.text.decode() if obj.type == "identifier" else None, attr.text.decode()))
+        return
+    if not _waits_alone(path):
+        return
+    way = "command" if path[0] in ("subprocess", "os") else "network"
+    seconds = None
+    if _has_timeout(path):
+        passed = _timeout(cur, fun, path, scope) == "passed"
+        seconds = _seconds(_timeout_arg(cur, path), local) if passed else None
+        name = _bound_to(cur) if path in _CARRIES else None
+        if name is not None:
+            box["carried"][name] = None if name in box["carried"] else seconds
+    else:
+        # requests.get(...).json() and urlopen(...).read() read what the timed call fetched.
+        base = _extended(next(iter(obj.named_children), None), scope) if obj is not None and obj.type == "call" else None
+        if base is not None and _has_timeout(base) and attr.text.decode() not in _RESET:
+            return
+    box["waits"].append({"way": way, "seconds": seconds, "at": _label(fun) or "call"})
+
+
+def facts(node, module, consts=None, waits=None):  # noqa: C901  48 on main and still 48; splitting the walker is its own refactor
+    """What this box itself proves about env, input, and calls out. [] when nothing here does.
+    Given a list as `waits`, it also gets one {"way", "seconds", "at"} for each call written here
+    that can wait; seconds is None when the call does not pass a timeout this file proves."""
+    outer, box = _outer(node, consts), _new_box(waits)
     found, claimed = [], []
 
     def inside(cur):
@@ -459,6 +641,7 @@ def facts(node, module, consts=None):
         timeout = _timeout(current, fun, path, scope)
         if timeout:
             fields["timeout"] = timeout
+        fields.update(_seconds_field(current, path, local, timeout))
         if sent_body(current, path) is not None:
             fields["sends"] = True
         host, shown = None, False
@@ -507,10 +690,12 @@ def facts(node, module, consts=None):
                 visit(child, inner, _fn_constants(cur, local))
             return
         if cur.type == "class_definition":
-            body = cur.child_by_field_name("body")
-            for child in body.children if body is not None else ():
-                visit(child, scope, local)
+            # The class body's own statements see its names; a method does not, as in Python.
+            for child, seen in _class_children(cur, local):
+                visit(child, scope, seen)
             return
+        # A lambda's parameters and a comprehension's names hide the outer ones.
+        local = _scoped(cur, local) if cur.type in _SCOPES else local
         if cur.type == "delete_statement":
             for target in cur.named_children:
                 if target.type == "subscript":
@@ -518,6 +703,7 @@ def facts(node, module, consts=None):
             return
         if cur.type == "call":
             on_call(cur, scope, local)
+            _on_wait(cur, scope, local, box)
         elif cur.type == "subscript" and not inside(cur):
             on_subscript(cur, scope, local, "set" if _is_target(cur) else "read")
         elif cur.type == "comparison_operator" and not inside(cur):
@@ -539,7 +725,75 @@ def facts(node, module, consts=None):
             visit(child, scope, local)
 
     visit(node, dict(module or {}), outer)
+    _settle(box, node)
     return found
+
+
+def _outer(node, consts):
+    """The names a box sees from its module: number constants and class constants, then `consts`."""
+    root = node
+    while root.parent is not None:
+        root = root.parent
+    return {**_module_numbers(root), **(consts or {})}
+
+
+def _new_box(waits):
+    """Where _on_wait records a box's waits: into `waits` when the caller gave a list."""
+    return {"waits": [] if waits is None else waits, "pending": [], "carried": {}}
+
+
+def _settle(box, node):
+    """An untraced method that may wait is a wait of unknown length, unless it is a method of a
+    connection bound once here with a proved timeout, and does not reset that timeout."""
+    for name, attr in box["pending"]:
+        if attr in _RESET or box["carried"].get(name) is None or not _only_receiver(node, name):
+            box["waits"].append({"way": "network", "seconds": None, "at": attr})
+
+
+def _seconds_field(call, path, local, timeout):
+    """{"seconds": n} when this call passes a timeout of n proved seconds, else {}."""
+    seconds = _seconds(_timeout_arg(call, path), local) if timeout == "passed" else None
+    return {"seconds": seconds} if seconds else {}
+
+
+def _class_children(cls, local):
+    """Each statement of a class body with the names it sees. The body's own statements see the
+    class's names (so a module constant of that name is hidden); a method does not, as in Python."""
+    body = cls.child_by_field_name("body")
+    kids = body.children if body is not None else ()
+    own = _bindings([child for child in kids if child.is_named], _assigned_value)
+    in_class = {name: value for name, value in local.items() if name not in own}
+    return [(child, local if child.type in ("function_definition", "decorated_definition") else in_class) for child in kids]
+
+
+def wait(node, module, consts=None):
+    """{"seconds", "network", "command"} when every call written in this box that can wait passes
+    one timeout this file proves, else None. network and command list those calls' names, so a
+    sentence names the calls it speaks of: a library this file cannot see may wait too."""
+    waits = []
+    facts(node, module, consts, waits)
+    seconds = {item["seconds"] for item in waits}
+    if len(seconds) != 1 or None in seconds:
+        return None
+    found = {"seconds": seconds.pop(), "network": [], "command": []}
+    for item in waits:
+        if item["at"] not in found[item["way"]]:
+            found[item["way"]].append(item["at"])
+    return found
+
+
+def _only_receiver(node, name):
+    """True when `name` appears in this box once bare, where it is bound, and otherwise only
+    as the object of an attribute: it is never passed on, returned, or rebound."""
+    bare, stack = 0, [node]
+    while stack:
+        cur = stack.pop()
+        if cur.type == "identifier" and cur.text.decode() == name:
+            parent = cur.parent
+            if not (parent is not None and parent.type == "attribute" and parent.child_by_field_name("object") == cur):
+                bare += 1
+        stack.extend(cur.named_children)
+    return bare == 1
 
 
 def _plain(fact):

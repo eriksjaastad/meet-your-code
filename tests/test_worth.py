@@ -408,8 +408,35 @@ class ChangedNamesTest(WorthCase):
         verdict = worth.classify(self.root, start, end)
         self.assertEqual(verdict["added"], [])
         [main] = verdict["files"]["cli.py"]["functions"]
-        # plan is still reached into (plan.read_text), and OLD_PLAN covers OLD_PLAN.exists.
+        # OLD_PLAN covers OLD_PLAN.exists; the parameter plan and plan.read_text are its own, never listed.
         self.assertEqual((main["name"], main["how"], main["gone"], main["added"]), ("main", "changed", ["OLD_PLAN", "PLAN.exists"], []))
+
+    def test_only_names_worth_teaching_are_listed(self):
+        """#9492: never a parameter, a local or a builtin ("a", "path", "len"); the module's names, imports and
+        attributes on them, and self's, are."""
+        before = ('import os\nfrom pathlib import Path\n\nLIMIT = 3\n\n\nclass Box:\n    def keep(self, path):\n'
+                  '        a = len(path)\n        return a\n')
+        after = ('import os\nfrom pathlib import Path\n\nLIMIT = 3\n\n\nclass Box:\n    def keep(self, path):\n'
+                 '        a = min(len(path), LIMIT)\n        self.size = a\n        return Path(path).exists() and os.getcwd()\n')
+        (self.root / "box.py").write_text(before)
+        start = commit(self.root, "box")
+        (self.root / "box.py").write_text(after)
+        end = commit(self.root, "keep more")
+        keep = next(f for f in worth.classify(self.root, start, end)["files"]["box.py"]["functions"] if f["name"] == "Box.keep")
+        self.assertEqual(keep["added"], ["LIMIT", "Path", "os.getcwd", "self.size"])
+        self.assertEqual(keep["gone"], [])
+
+    def test_a_removed_definition_and_a_removed_file_are_listed(self):
+        """#9492: a merge that only deletes a function still says so, and a deleted file lists what it held."""
+        (self.root / "gone.py").write_text("def one():\n    return 1\n\n\nclass Two:\n    def three(self):\n        return 3\n")
+        start = commit(self.root, "gone")
+        (self.root / "helpers.py").write_text(HELPERS.replace("\n\n\ndef other():\n    return 'y'\n", "\n"))
+        (self.root / "gone.py").unlink()  # governance: allow-delete DS001: a file in this test's own temporary repository, deleted to test a deletion
+        end = commit(self.root, "drop")
+        files = worth.classify(self.root, start, end)["files"]
+        self.assertEqual(files["helpers.py"]["functions"], [{"name": "other", "line": 5, "how": "removed", "kind": "function"}])
+        self.assertEqual([(f["name"], f["how"], f["kind"]) for f in files["gone.py"]["functions"]],
+                         [("one", "removed", "function"), ("Two", "removed", "class")], "a method goes with its class")
 
 
 class UnchartedTest(WorthCase):
@@ -434,7 +461,7 @@ class UnchartedTest(WorthCase):
 
         [shown] = worth.uncharted(verdict, found["outside"])
         self.assertEqual(shown["file"], "lib/auth.ts")
-        self.assertEqual(shown["functions"], [{"name": "signIn", "line": 7, "how": "new"}])
+        self.assertEqual(shown["functions"], [{"name": "signIn", "line": 7, "how": "new", "kind": "function"}])
         self.assertIn("new function: signIn in lib/auth.ts", shown["reasons"])
         self.assertIn("lib/auth.ts now reads a secret or setting from the environment: process.env.ALLOWED_EMAIL_DOMAIN",
                       shown["reasons"])

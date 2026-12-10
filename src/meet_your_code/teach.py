@@ -1111,25 +1111,44 @@ def _things(names: list[str]) -> str:
     return {1: "one thing", 2: "two things", 3: "three things"}.get(len(names), f"{len(names)} things")
 
 
+def _interleave(first: list[str], second: list[str]) -> list[str]:
+    """a1, b1, a2, b2, ... and then the longer list's rest."""
+    out = []
+    for n in range(max(len(first), len(second))):
+        out += [*first[n:n + 1], *second[n:n + 1]]
+    return out
+
+
 def change_lesson(lesson: dict, functions: list[dict]) -> dict:
     """The lesson a merge asks about for a part that was charted before it (#9492): the part's own lesson with its
     question, its teach-back facts and its opening sentence (`change`) about what the merge changed, not about what the
-    whole part is for. `functions` are worth's new or changed functions in the part's changed files, each with its
-    `file`. A function the part's walk passes through is picked first, then a changed one; a class whose changed method
-    is listed too gives way to the method. Only what the parse shows is said, in plain words before the code's names:
-    which names the function's code no longer uses or now uses, never what that does to the program."""
+    whole part is for. `functions` are worth's new, changed or removed definitions in the part's changed files, each with
+    its `file`. One the part's walk passes through is picked first, then a changed one, a removed one, a new one; a class
+    whose changed method is listed too gives way to the method. Only what the parse shows is said, in plain words before
+    the code's names: what was added or removed, which names a definition's code no longer uses or now uses, never what
+    that does to the program. The facts come in the order the points show them: the names the question printed first,
+    removed and added taking turns, so the three points shown are about what was asked."""
     listed = {(f["file"], f["name"]) for f in functions}
     inner = [f for f in functions if not any(file == f["file"] and name.startswith(f["name"] + ".") for file, name in listed)]
     walked = {(s.get("file"), s["box_name"].removesuffix("()").rsplit(".", 1)[-1]) for s in lesson.get("walk") or []}
-    fn = min(inner, key=lambda f: ((f["file"], f["name"].rsplit(".", 1)[-1]) not in walked, f["how"] != "changed"))
-    name, file = f"{fn['name']}()", fn["file"]
+    order = {"changed": 0, "removed": 1, "new": 2}
+    fn = min(inner, key=lambda f: ((f["file"], f["name"].rsplit(".", 1)[-1]) not in walked, order.get(f["how"], 3)))
+    is_class = fn.get("kind") == "class"
+    name = f"class {fn['name']}" if is_class else f"{fn['name']}()"  # how the sentences name it
+    thing = "class" if is_class else "function"
+    file = fn["file"]
     short = file.rsplit("/", 1)[-1]
     part = lesson["name"] if lesson.get("kind") != "shared" else f"the code in {lesson['name'].rsplit('/', 1)[-1]}"
     gone, added = fn.get("gone") or [], fn.get("added") or []
     at = {"file": file, "lines": [fn["line"]] if fn.get("line") else [], "box": name}
     if fn["how"] == "new":
-        change, ask = f"This merge added a new function, {name}, to {short}.", f"What does {name} do for {part}?"
-        facts = [{"name": fn["name"], "text": f"{part} has a new function, {name}", **at}]
+        shown = fn["name"] if is_class else name
+        change, ask = f"This merge added a new {thing}, {shown}, to {short}.", f"What does {shown} do for {part}?"
+        facts = [{"name": fn["name"], "text": f"{part} has a new {thing}, {shown}", **at}]
+    elif fn["how"] == "removed":
+        change = f"This merge removed {name} from {short}."
+        ask = f"What did it do, and what does {part} do without it?"
+        facts = [{"name": fn["name"], "text": f"{name} was removed", **at}]
     else:
         if gone and added:
             change = (f"This merge changed what {name} in {short} uses: it stopped using {_things(gone)} and started using "
@@ -1143,10 +1162,9 @@ def change_lesson(lesson: dict, functions: list[dict]) -> dict:
             ask = f"What does {part} do with {'it' if len(added) == 1 else 'them'} now?"
         else:
             change, ask = f"This merge changed the code inside {name} in {short}.", f"What does {part} do differently now?"
-        facts = [
-            *({"name": n, "text": f"{name} no longer uses {n}", **at} for n in gone),
-            *({"name": n, "text": f"{name} now uses {n}", **at} for n in added),
-        ] or [{"name": fn["name"], "text": f"the code inside {name} changed", **at}]
+        says = {**{n: f"{name} no longer uses {n}" for n in gone}, **{n: f"{name} now uses {n}" for n in added}}
+        printed = _interleave(gone[:3], added[:3]) + _interleave(gone[3:], added[3:])
+        facts = [{"name": n, "text": says[n], **at} for n in printed] or [{"name": fn["name"], "text": f"the code inside {name} changed", **at}]
     return {**lesson, "question": f"{change} {ask}", "change": change, "facts": facts}
 
 

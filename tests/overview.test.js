@@ -968,7 +968,7 @@ test("skipping posts once, with the merge's range, and the page says Skipped", a
   assert.ok(root.innerHTML.includes("Saving…"));
   release({ asked: { outcome: "skipped", question: "What is demo for?" }, check: null });
   await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(logged, [{ from: FROM, to: TO, question_id: "component:python:demo", outcome: "skipped" }], "one post, no answer text");
+  assert.deepEqual(logged, [{ from: FROM, to: TO, question_id: "component:python:demo", question: "What is demo for?", outcome: "skipped" }], "one post, no answer text");
   assert.ok(question(root.innerHTML).includes("<strong>Skipped</strong>"));
   click({ "data-action": "merge-answer", "data-question": "component:python:demo" });
   assert.equal(logged.length, 1, "a done question posts nothing more");
@@ -994,7 +994,7 @@ test("answering posts the words once and shows the coaching the server ran; a re
   click({ "data-action": "merge-answer", "data-question": "component:python:demo" });
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(logged.length, 2);
-  assert.deepEqual(logged[1], { from: FROM, to: TO, question_id: "component:python:demo", outcome: "answered", answer: "demo runs the helper" });
+  assert.deepEqual(logged[1], { from: FROM, to: TO, question_id: "component:python:demo", question: "What is demo for?", outcome: "answered", answer: "demo runs the helper" });
   const html = question(root.innerHTML);
   assert.ok(html.includes("<strong>Answered</strong>"));
   assert.ok(html.includes("demo runs &lt;things&gt;"), "the coaching result, as Practice your answer shows it");
@@ -1010,11 +1010,15 @@ test("answering posts the words once and shows the coaching the server ran; a re
 
 // #9492: a request typed in the answer box is not an answer; a part charted before asks about what changed in it.
 test("a request in the merge answer box opens the part's walk and logs nothing", async () => {
-  for (const text of ["teach me how the code works", "Explain it", "show me the code", "How does it work", "what does main do", "is it the command?"]) {
-    assert.ok(isRequest(text), text);
+  const facts = ["OLD_DEFAULT_PLAN", "DEFAULT_PLAN.exists"];
+  for (const text of ["teach me how the code works", "Explain it", "show me the code", "help me understand this", "How does it work?",
+                      "is it the command?", "what is this", "I don't understand", "help", "why is this here"]) {
+    assert.ok(isRequest(text, facts), text);
   }
-  for (const text of ["demo runs the helper", "It explains the plan as a chart.", "main shows how the code works"]) {
-    assert.equal(isRequest(text), false, text);
+  for (const text of ["demo runs the helper", "It explains the plan as a chart.", "main shows how the code works", "it starts the server?",
+                      "it no longer checks the old plan name?", "How does it work", "what does main do",
+                      "does it stop reading OLD_DEFAULT_PLAN?", "What does it do? It stops reading the old plan file for good now"]) {
+    assert.equal(isRequest(text, facts), false, text);
   }
   const data = samplePythonData();
   const fields = { merge_answer: "teach me how the code works" };
@@ -1028,6 +1032,13 @@ test("a request in the merge answer box opens the part's walk and logs nothing",
   assert.equal(root.innerHTML.includes("ov-merge-question"), false);
   click({ "data-action": "back" });
   assert.ok(question(root.innerHTML).includes('data-action="merge-answer"'), "the question still waits");
+  assert.ok(question(root.innerHTML).includes("teach me how the code works</textarea>"), "the words typed stay in the box");
+  // A hedged answer phrased as a question is graded, not taken for a request.
+  fields.merge_answer = "it starts the server?";
+  click({ "data-action": "merge-answer", "data-question": "component:python:demo" });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(logged.map((b) => b.answer), ["it starts the server?"]);
+  logged.length = 0;
   // A request about a part the page cannot open is still never logged.
   const lost = formRoot({ merge_answer: "explain this" });
   createApp(lost.root, data, lessonTeach(), async () => ({}), { get: () => "vibe", set() {} },
@@ -2102,10 +2113,10 @@ test("a merge that dropped the old default plan asks about it, and 'teach me' op
     await lesson.waitFor();
     assert.match(await lesson.locator(".ov-walk-steps li").first().innerText(), /^It starts at main\(\)/);
     assert.equal(readdirSync(home).includes("learning-log.jsonl"), false, "nothing logged as an answer");
-    // Back on the first screen the question still waits, its box empty.
+    // Back on the first screen the question still waits.
     await page.locator('[data-action="back"]').click();
     await asked.waitFor();
-    assert.equal(await asked.locator("textarea").inputValue(), "");
+    assert.equal(await asked.locator("textarea").inputValue(), "teach me how the code works", "the words typed are kept");
     await asked.locator("textarea").fill("main reads the plan path it is given");
     await asked.locator('[data-action="merge-answer"]').click();
     const check = asked.locator(".ov-check");

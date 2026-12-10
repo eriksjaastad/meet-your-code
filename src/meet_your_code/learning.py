@@ -127,15 +127,18 @@ def validate(packet, body):
 
 
 def record(packet, root, head, body, coach, lesson_for):
-    """Log one answer or skip for a merge question; `lesson_for(lesson, start, end)` is the lesson the page asked it
-    from (about what the merge changed, #9492), `coach(that lesson, answer)` the teach-back check and
+    """Log one answer or skip for a merge question; `lesson_for(lesson, start, end)` lists the lessons the server would
+    ask it from (about what the merge changed, #9492): the one whose question the page sent is logged, so the log holds
+    the question shown, and any other question is refused. `coach(that lesson, answer)` is the teach-back check and
     `head` the commit the overview (and so the question) was drawn from.
     Returns {"asked": ..., "check": result or None}. A merge already in the log is refused (one question per
     merge), and an answer whose coaching failed is not logged, so it can be answered again."""
     start, end, lesson, outcome, answer = validate(packet, body)
     if end != head:  # a tab from an earlier merge, after the next one restarted the server on newer code
         raise Stale("this page is from an earlier merge than the code now shown; reload it")
-    shown = lesson_for(lesson, start, end)
+    shown = next((x for x in lesson_for(lesson, start, end) if x.get("question") == body.get("question")), None)
+    if shown is None:
+        raise PlanError("that is not the question this merge asks; reload the page")
     path = log_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with _LOCK:

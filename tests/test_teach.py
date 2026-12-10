@@ -525,6 +525,18 @@ class ComponentLessonTest(unittest.TestCase):
                          "This merge changed what main() in cli.py uses: it stopped using two things and started using one thing "
                          "(stopped: OLD_PLAN and PLAN.exists; started: NEW_PLAN).")
         self.assertEqual(teach.change_lesson(shop, methods[:1])["question"], "This merge added a new function, fresh(), to m.py. What does fresh() do for shop?")
+        # A class is called a class (P3-D), and a removed definition is asked about, not "What is shop for?" (P2-B).
+        made = teach.change_lesson(shop, [{"file": "m.py", "name": "Foo", "line": 1, "how": "new", "kind": "class"}])
+        self.assertEqual(made["question"], "This merge added a new class, Foo, to m.py. What does Foo do for shop?")
+        dropped = teach.change_lesson(shop, [{"file": "alpha.py", "name": "unused", "line": 6, "how": "removed", "kind": "function"}])
+        self.assertEqual(dropped["question"], "This merge removed unused() from alpha.py. What did it do, and what does shop do without it?")
+        self.assertEqual([f["text"] for f in dropped["facts"]], ["unused() was removed"])
+        # The first facts, which the three points show, are the names the question printed, removed and added in turn (P3-E).
+        many = {**main_changed, "gone": ["A_ONE", "B_TWO", "C_THREE", "D_FOUR"], "added": ["E_FIVE", "F_SIX"]}
+        asked = teach.change_lesson(shop, [many])
+        self.assertIn("(stopped: A_ONE, B_TWO, C_THREE and 1 more; started: E_FIVE and F_SIX)", asked["question"])
+        self.assertEqual([f["name"] for f in asked["facts"]][:3], ["A_ONE", "E_FIVE", "B_TWO"])
+        self.assertEqual([f["name"] for f in asked["facts"]][-1], "D_FOUR", "a name the question did not print comes last")
         quiet = teach.change_lesson(self.by_id["shared:python:shop/store.py"], [other])
         self.assertEqual(quiet["question"], "This merge changed the code inside tidy() in other.py. What does the code in store.py do differently now?")
         self.assertEqual([f["text"] for f in quiet["facts"]], ["the code inside tidy() changed"])

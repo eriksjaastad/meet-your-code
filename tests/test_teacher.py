@@ -348,15 +348,40 @@ class TeacherTest(unittest.TestCase):
         unnamed = check_teach_back(self.packet, "secrets", wrong[2])
         self.assertEqual((unnamed["named"], [m["where"] for m in unnamed["missed"]]), ([], ["lines 4-9 of kiln.py"]))
 
-    def test_a_setting_is_named_only_in_capitals_and_as_a_whole_word(self):
-        """#9492: "the plan path" never credits the learner with naming PATH; a function name still ignores case."""
+    def test_a_name_is_credited_only_as_the_code_spells_it(self):
+        """#9492: exactly, as a whole word, and only a name of 4+ characters or one holding "_" or "."."""
         mentions = teacher._mentions
         self.assertFalse(mentions("it reads the plan path you give it", "PATH"))
         self.assertFalse(mentions("it reads MY_PATH", "PATH"))
         self.assertTrue(mentions("it reads PATH first", "PATH"))
-        self.assertTrue(mentions("Fire_Kiln runs it", "fire_kiln"))
+        self.assertFalse(mentions("Fire_Kiln runs it", "fire_kiln"))
+        self.assertTrue(mentions("fire_kiln runs it", "fire_kiln"))
+        self.assertTrue(mentions("it calls os.getcwd now", "os.getcwd"))
+        for short in ("a", "run", "len"):
+            self.assertFalse(mentions(f"it has {short} in it", short), short)
         back = check_teach_back(self.packet, "secrets", "it reads the studio_api_key")
         self.assertEqual(back["named"], [], "a key written in small letters is not the key")
+
+    def test_ordinary_sentences_credit_no_change_fact(self):
+        """#9492, property-style: no sentence of ordinary words names a fact, however the words are drawn."""
+        import random
+
+        lesson = {"id": "component:python:app", "kind": "component", "name": "app", "about": "app is a command.",
+                  "vibe_summary": "v", "walk": [], "facts": []}
+        # A name that is itself an ordinary word (a function called helper, or Path opening a sentence) is credited when
+        # written so: the known limit.
+        names = ["DEFAULT_PLAN.exists", "OLD_DEFAULT_PLAN", "os.getcwd", "self.size", "LIMIT", "load_plan"]
+        fn = {"name": "main", "line": 3, "how": "changed", "kind": "function", "file": "src/app/cli.py", "gone": names[:3], "added": names[3:]}
+        asked = teach.change_lesson(lesson, [fn])
+        words = ("it the a an and or not now no longer uses reads plan plans path paths default old new file files run runs "
+                 "command takes checks size limit length len help helps helper's main cli app code program then when "
+                 "self exists getcwd os folder current working directory").split()
+        rng = random.Random(9492)
+        for _ in range(500):
+            sentence = " ".join(rng.choice(words) for _ in range(rng.randint(3, 14)))
+            sentence = sentence[0].upper() + sentence[1:] + rng.choice([".", "?", ""])
+            back = teacher._deterministic_teach_back({}, asked, sentence)
+            self.assertEqual(back["named"], [], sentence)
 
     def test_every_teach_back_item_is_tied_to_the_lines_it_was_parsed_from(self):
         """#9297: right, missed and wrong each point at a line of code the parser found."""

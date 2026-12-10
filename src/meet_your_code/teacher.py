@@ -609,16 +609,12 @@ def _facts(question: dict) -> list[dict]:
     return facts
 
 
-_UPPER_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
-
-
 def _mentions(text: str, name: str) -> bool:
-    """Whether `text` names `name` as a whole word (so "entry" never counts as "try"). An all-capitals name, such as an
-    environment setting, must be written in capitals: "the plan path" never names PATH (#9492)."""
-    if not name:
+    """Whether `text` names `name` exactly as the code spells it, as a whole word (#9492): case counts, so "the plan
+    path" never names PATH, and a short plain word such as "a", "run" or "len" never counts at all, since an ordinary
+    sentence holds it. A name counts when it has 4 or more characters or holds "_" or "."."""
+    if len(name) < 4 and "_" not in name and "." not in name:
         return False
-    if not _UPPER_NAME.fullmatch(name):
-        text, name = text.lower(), name.lower()
     return re.search(rf"(?<![\w.]){re.escape(name)}(?![\w])", text) is not None
 
 

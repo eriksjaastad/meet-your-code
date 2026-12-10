@@ -198,8 +198,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         def coach(lesson, answer):  # checked against the facts of the question asked: the change's, for a change (#9492)
             return teacher.check_teach_back({**packet, "lessons": [lesson]}, lesson["id"], answer, connection=Mock())
 
-        def lesson_for(lesson, start, end):  # the lesson changes.json gave the page this merge's question from (#9492)
-            return merge_lesson(snap, self.drawn.overview, packet, lesson, start, end)
+        def lesson_for(lesson, start, end):  # the lessons this merge's question can be asked from (#9492)
+            return merge_lessons(snap, self.drawn.overview, packet, lesson, start, end)
 
         try:
             result = learning.record(packet, Path(snap["root"]).resolve(), snap.get("head"), data, coach, lesson_for)
@@ -495,33 +495,39 @@ def _change_lessons(found, verdict, payload, packet):
 def read_changes(snap, payload, packet, start, end):
     """changes.changes' answer for the merge start..end, with what changed in its code read once: the changed files in
     no part with their functions and the parser's reasons (#9399), and for each part charted before the merge the
-    question about what changed in it (#9492). When the code changes cannot be read, `uncharted_error` says why and the
-    parts keep their lessons' own questions; the lesson's parts still show."""
+    question about what changed in it (#9492). When the code changes cannot be read, the parts keep their lessons' own
+    questions, and `uncharted_error` says why the changed files in no part are not shown, when there are any."""
     found = changes.changes(snap, payload, start, end)
     if not (found["parts"] or found["outside"]):
         return {**found, "uncharted": []}
     try:
         verdict = worth.classify(snap["root"], start, end)
     except (PlanError, OSError) as exc:
-        return {**found, "uncharted_error": f"Could not read what changed inside the code: {exc}"}
+        if not found["outside"]:  # governance: allow-silent SF002: nothing is missing from the page but the change question, and the lesson's own question is asked instead
+            return {**found, "uncharted": []}
+        return {**found, "uncharted_error": f"Could not read what changed outside the charted parts: {exc}"}
     changed = _change_lessons(found, verdict, payload, packet)
     for part in found["parts"]:
         if taught.part_id(part) in changed:
-            part["question"] = changed[taught.part_id(part)]["question"]
+            asked = changed[taught.part_id(part)]
+            # The names an answer can be credited with, so the page can tell a short question from an answer naming them.
+            part.update(question=asked["question"], names=[f["name"] for f in asked["facts"]])
     return {**found, "uncharted": worth.uncharted(verdict, found["outside"])}
 
 
-def merge_lesson(snap, payload, packet, lesson, start, end):
-    """The lesson the page asked this merge's question from, as read_changes gave it: `lesson`'s change lesson when the
-    part was charted before the merge, else `lesson` itself, as the page shows it when the code changes can't be read."""
+def merge_lessons(snap, payload, packet, lesson, start, end):
+    """The lessons this merge's question about `lesson` can be asked from (#9492): its change lesson, when the part was
+    charted before the merge and the code changes can be read now, and `lesson` itself, which the page asks when they
+    could not be read as it loaded."""
     found = changes.changes(snap, payload, start, end)
     if not found["parts"]:
-        return lesson
+        return [lesson]
     try:
         verdict = worth.classify(snap["root"], start, end)
-    except (PlanError, OSError):  # governance: allow-silent SF002: changes.json said why, and the page asked the lesson's own question
-        return lesson
-    return _change_lessons(found, verdict, payload, packet).get(lesson["id"], lesson)
+    except (PlanError, OSError):  # governance: allow-silent SF002: the page then asked the lesson's own question, still accepted
+        return [lesson]
+    changed = _change_lessons(found, verdict, payload, packet).get(lesson["id"])
+    return [changed, lesson] if changed else [lesson]
 
 
 class OverviewServer(Server):

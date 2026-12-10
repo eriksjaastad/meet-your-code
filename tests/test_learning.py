@@ -12,6 +12,7 @@ from unittest import mock
 
 from meet_your_code import changes, learning
 from meet_your_code.server import OverviewServer
+from meet_your_code.state import PlanError
 from test_changes import MergeCase, commit
 
 ALPHA_CHANGED = "This merge changed the code inside main() in alpha.py. What does alpha do differently now?"
@@ -52,7 +53,7 @@ class LearningLogTest(MergeCase):
         return json.loads(conn.getresponse().read())
 
     def body(self, **extra):
-        return {"from": self.start, "to": self.end, "question_id": self.qid, "outcome": "skipped", **extra}
+        return {"from": self.start, "to": self.end, "question_id": self.qid, "question": ALPHA_CHANGED, "outcome": "skipped", **extra}
 
     def lines(self):
         return [json.loads(line) for line in self.log.read_text().split("\n") if line]
@@ -80,6 +81,16 @@ class LearningLogTest(MergeCase):
         for code in ("return shared", "def main", "shared() * 2", "lines", said["check"]["what_the_code_does"]):
             self.assertNotIn(code, text, "the log keeps counts, never the code or the coaching's words about it")
 
+    def test_the_log_holds_the_question_the_page_showed(self):
+        """#9492: a page that loaded while the code changes could not be read asked the lesson's own question; an
+        answer posted once they can be read is logged and coached under that question, not the change question."""
+        with mock.patch("meet_your_code.worth.classify", side_effect=PlanError("git diff did not answer in 10 s")):
+            shown = next(p for p in self.changes_json()["parts"] if p["name"] == "alpha")
+        self.assertNotIn("question", shown)
+        status, said = self.post(self.body(outcome="answered", answer="alpha doubles it", question="What is alpha for?"))
+        self.assertEqual((status, said["asked"]["question"], said["check"]["question"]), (200, "What is alpha for?", "What is alpha for?"))
+        self.assertEqual(self.lines()[0]["question"], "What is alpha for?")
+
     def test_a_skip_is_one_line_with_no_answer_or_coaching(self):
         status, said = self.post(self.body())
         self.assertEqual((status, said["check"], said["asked"]["outcome"]), (200, None, "skipped"))
@@ -100,6 +111,8 @@ class LearningLogTest(MergeCase):
             "answer not text": self.body(outcome="answered", answer=["x"]),
             "answer too long": self.body(outcome="answered", answer="x" * (learning.MAX_ANSWER + 1)),
             "skip carrying words": self.body(answer="sneaky"),
+            "a question this merge does not ask": self.body(question="What is <b>alpha</b> for, really?"),
+            "no question": {k: v for k, v in self.body().items() if k != "question"},
         }
         for why, body in bad.items():
             with self.subTest(why):
@@ -125,7 +138,7 @@ class LearningLogTest(MergeCase):
         status, said = self.post(self.body(outcome="answered", answer="old tab", **{"from": self.end, "to": self.end}), server=newer)
         self.assertEqual(status, 409)
         self.assertIn("earlier merge", said["error"])
-        self.assertEqual(self.post(self.body(**{"from": self.end, "to": later}, outcome="answered", answer="b"), server=newer)[0], 200)
+        self.assertEqual(self.post(self.body(**{"from": self.end, "to": later}, outcome="answered", answer="b", question="What is alpha for?"), server=newer)[0], 200)
         text = self.log.read_bytes()
         self.assertTrue(text.startswith(first), "earlier lines are never rewritten")
         self.assertEqual(text.count(b"\n"), 2)

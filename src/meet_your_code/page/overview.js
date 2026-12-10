@@ -1255,7 +1255,7 @@ export function renderChanges(changes, data = {}, teach = undefined, merge = {})
   </section>`;
 }
 
-const HOW_CHANGED = { new: "New function", changed: "Changed function" };
+const HOW_CHANGED = { new: "New function", changed: "Changed function", removed: "Removed function" };
 
 /** The changed files in no part that the parser found something in (#9399): each one's new or changed functions at
  * file:line, then what changed in plain words with the parser's exact words folded under them (#9400). A lesson opened
@@ -1286,18 +1286,38 @@ export function mergeLesson(changes, teach) {
   const lessons = list(teach?.lessons);
   for (const p of newParts(changes)) {
     const found = lessons.find((x) => x?.id === `${p?.kind}:${p?.language}:${p?.name}` && typeof x.question === "string");
-    // A part charted before the merge is asked about what the merge changed in it (#9492), as the server worked it out.
-    if (found) return typeof p.question === "string" ? { ...found, question: p.question } : found;
+    // A part charted before the merge is asked about what the merge changed in it (#9492), as the server worked it out,
+    // with the names an answer to it can be credited with.
+    if (found) return typeof p.question === "string" ? { ...found, question: p.question, facts: strings(p.names).map((name) => ({ name })) } : found;
   }
   return undefined;
 }
 
 // What reads as asking to be taught rather than an answer (#9492): such words open the part's lesson and are never graded.
-const REQUEST = /^\s*(?:please\s+)?(?:teach me|explain|show me|tell me|walk me through|how does|how do|what does)\b/i;
+const REQUEST = /^\s*(?:please\s+)?(?:teach me|explain|show me|tell me|walk me through|help me understand)\b/i;
+const SHORT_QUESTION = 8; // words: a longer question is a hedged answer, and is graded
 
-/** Whether `text` typed in the answer box is a request or a question (it ends in "?"), not an answer. */
-export function isRequest(text) {
-  return REQUEST.test(text) || /\?\s*$/.test(text);
+// Whether `text` names `name` as the teach-back check credits it (teacher._mentions): exactly, as a whole word, and only
+// a name of 4 or more characters or one holding "_" or ".".
+function namesIt(text, name) {
+  if (name.length < 4 && !/[_.]/.test(name)) return false;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\w.])${escaped}(?![\\w])`).test(text);
+}
+
+// A question asked back opens with one of these; a hedged answer ("it no longer checks the old plan name?") does not.
+const ASKING = /^\s*(?:how|what|why|where|which|who|when|is|are|does|do|did|can|could|would|should|will)\b/i;
+// Being lost, said with or without a question mark.
+const LOST = /^\s*(?:what is this|what's this|why is this here|i don'?t understand|i do not understand|i don'?t get it|help)\b/i;
+
+/** Whether `text` typed in the answer box asks to be taught rather than answers: it starts with teach me, explain, show
+ * me, tell me, walk me through or help me understand, or it is at most 8 words naming none of `factNames` (the names an
+ * answer can be credited with) that is a question opening with a question word, or says the learner is lost ("what is
+ * this", "I don't understand", "help"). Anything else is graded, a hedged "it starts the server?" too. */
+export function isRequest(text, factNames = []) {
+  if (REQUEST.test(text)) return true;
+  if (text.trim().split(/\s+/).length > SHORT_QUESTION || strings(factNames).some((name) => namesIt(text, name))) return false;
+  return LOST.test(text) || (/\?\s*$/.test(text) && ASKING.test(text));
 }
 
 const OUTCOME_TEXT = { answered: "Answered", skipped: "Skipped" };
@@ -1868,7 +1888,9 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
     if (merge.pending || merge.asked) return;
     merge = { ...merge, pending: body.outcome, error: null };
     draw();
-    const reply = await postLog({ from: changes?.from, to: changes?.to, question_id: qid, ...body });
+    // The question shown goes with it, so the log holds what was asked; the server checks it is one it would ask.
+    const question = mergeLesson(changes, teach)?.question;
+    const reply = await postLog({ from: changes?.from, to: changes?.to, question_id: qid, question, ...body });
     // Answered or skipped now, or already (a 409 says how): either way the question is done.
     merge = reply?.asked
       ? { asked: reply.asked, check: reply.check }
@@ -1976,7 +1998,8 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
         draw();
         return;
       }
-      if (isRequest(text)) {
+      const current = mergeLesson(changes, teach);
+      if (isRequest(text, list(current?.facts).map((f) => f?.name))) {
         // Asked to be taught: open the part's lesson walk instead; nothing is logged, and the question waits on the first screen.
         const opened = lessonState(data, value("data-question"), state.mode);
         if (!opened) {
@@ -1985,9 +2008,8 @@ export function createApp(root, data, teach = undefined, post = postTeacher, mod
           draw();
           return;
         }
-        const box = root.querySelector?.('[name="merge_answer"]');
-        if (box) box.value = "";
-        merge = { ...merge, text: "", error: null };
+        save(); // the words stay in the box for when the learner comes back to answer
+        merge = { ...merge, error: null };
         if (teaching) teaching = { ...teaching, tour: null, picking: false };
         state = opened;
         draw();

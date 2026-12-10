@@ -226,6 +226,20 @@ class ChangesServerTest(MergeCase):
         found = read_changes(changes.snapshot(self.root), payload, teach.from_overview(payload), self.end, later)
         self.assertEqual([(p["name"], p.get("question")) for p in found["parts"]], [("gamma", None)],
                          "every file of gamma is new, so its lesson asks what it is for")
+        # A merge that only deletes a function from a part still asks about that, never "What is alpha for?" (P2-B).
+        (self.root / "alpha.py").write_text("from helpers import shared\n\ndef main():\n    return shared() * 2\n\n\ndef unused():\n    return 0\n")
+        before = commit(self.root, "an unused function")
+        (self.root / "alpha.py").write_text("from helpers import shared\n\ndef main():\n    return shared() * 2\n")
+        after = commit(self.root, "drop it")
+        payload = overview.build(self.root)
+        found = read_changes(changes.snapshot(self.root), payload, teach.from_overview(payload), before, after)
+        [alpha] = found["parts"]
+        self.assertEqual(alpha["question"], "This merge removed unused() from alpha.py. What did it do, and what does alpha do without it?")
+        self.assertEqual(alpha["names"], ["unused"])
+        # When the code changes can't be read and no changed file is outside the parts, nothing is missing to say.
+        with mock.patch("meet_your_code.worth.classify", side_effect=PlanError("git diff did not answer in 10 s")):
+            found = read_changes(changes.snapshot(self.root), payload, teach.from_overview(payload), before, after)
+        self.assertEqual((found["uncharted"], "uncharted_error" in found, "question" in found["parts"][0]), ([], False, False))
 
     def test_a_failure_reading_changes_outside_the_parts_is_said_and_the_parts_still_show(self):
         server = self.serve(self.snap)
@@ -236,7 +250,7 @@ class ChangesServerTest(MergeCase):
         self.assertEqual(len(found["parts"]), 4)
         self.assertNotIn("uncharted", found)
         self.assertEqual(found["uncharted_error"],
-                         "Could not read what changed inside the code: git diff did not answer in 10 s")
+                         "Could not read what changed outside the charted parts: git diff did not answer in 10 s")
 
     def test_a_bad_range_is_a_400_with_the_reason(self):
         server = self.serve(self.snap)

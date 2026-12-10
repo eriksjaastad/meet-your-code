@@ -128,8 +128,9 @@ def _empty():
     """The facts of a file that is not there. defs: {qualified name: (shape with strings, shape without)};
     calls: {(owner, resolved callee)}; names: {bound name: (module, name in it)}; access: {(owner, kind, what)};
     sensitive: owners that handle login, secrets or user input; fails: Counter per owner; lines: {qualified name:
-    the line its definition starts on}; uses: {qualified name: the names its Python code reads or sets}."""
-    return {"exact": "", "shape": "", "defs": {}, "lines": {}, "uses": {}, "calls": set(), "imports": set(), "names": {}, "routes": set(),
+    the line its definition starts on}; uses: {qualified name: the names worth teaching its Python code uses}; kinds:
+    {qualified name: "class" or "function"}."""
+    return {"exact": "", "shape": "", "defs": {}, "lines": {}, "uses": {}, "kinds": {}, "calls": set(), "imports": set(), "names": {}, "routes": set(),
             "fails": Counter(), "hosts": set(), "marks": Counter(), "access": set(), "sensitive": set(), "toplevel": ""}
 
 
@@ -216,17 +217,44 @@ def _blank(node):
     return ast.dump(_Shape(True).visit(ast.parse(ast.unparse(node), mode="eval"))) if node is not None else ""
 
 
-def _uses(node):
-    """The names and dotted names a definition's code reads or sets, whole chains only (`a.b.c`, not also `a.b`
-    or `a`), so what a changed function stopped or started using can be said (#9492)."""
+def _module_names(tree):
+    """The names a module binds at its top level: its imports, functions, classes and assigned names."""
+    found = set()
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            found.add(stmt.name)
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            found.update((a.asname or a.name).split(".")[0] for a in stmt.names)
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            found.update(n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name))
+    return found
+
+
+def _uses(node, module):
+    """The names worth teaching that a definition's code uses (#9492), whole chains only (`a.b.c`, not also `a.b` or
+    `a`): the module's own names and imports (`module`) and attributes and calls on them, or on self or cls. Never the
+    definition's own parameters and locals, nor a builtin such as len: "path" or "a" is not something to learn."""
+    own = {a.arg for n in ast.walk(node) if isinstance(n, ast.arguments)
+           for a in (*n.posonlyargs, *n.args, *n.kwonlyargs, *(x for x in (n.vararg, n.kwarg) if x))}
+    own |= {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    own |= {n.name for n in ast.walk(node) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n is not node}
+    own -= {name for n in ast.walk(node) if isinstance(n, ast.Global) for name in n.names}
     inner = {id(n.value) for n in ast.walk(node) if isinstance(n, ast.Attribute)}
-    return {name for n in ast.walk(node) if isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in inner
-            and (name := _dotted(n))}
+    chains = {name for n in ast.walk(node) if isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in inner
+              and (name := _dotted(n))}
+    kept = set()
+    for chain in chains:
+        root = chain.split(".")[0]
+        if root in module and root not in own or "." in chain and root in ("self", "cls"):
+            kept.add(chain)
+    return kept
 
 
 class _PythonFacts(ast.NodeVisitor):
-    def __init__(self, name, facts, sensitive_names):
+    def __init__(self, name, facts, sensitive_names, module=frozenset()):
         self.name, self.facts, self.sensitive_names, self.stack, self.guards = name, facts, sensitive_names, [], []
+        self.module = module  # the names the file binds at its top level (#9492)
 
     def owner(self):
         return ".".join(self.stack) or MODULE
@@ -236,7 +264,8 @@ class _PythonFacts(ast.NodeVisitor):
         holder = ast.Module(body=[node], type_ignores=[])
         self.facts["defs"][qual] = (_dump(holder, False, ""), _dump(holder, True, ""))
         self.facts["lines"][qual] = node.lineno
-        self.facts["uses"][qual] = _uses(node)
+        self.facts["uses"][qual] = _uses(node, self.module)
+        self.facts["kinds"][qual] = "class" if isinstance(node, ast.ClassDef) else "function"
         for deco in node.decorator_list:
             if _GUARD.search(_dotted(deco) or ""):
                 self.facts["sensitive"].add(qual)
@@ -363,7 +392,7 @@ def _python(name, text):
         _dump(ast.Module(body=[s], type_ignores=[]), True) for s in tree.body
         if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)) and handles(s)
     )
-    _PythonFacts(name, facts, sensitive).visit(tree)
+    _PythonFacts(name, facts, sensitive, _module_names(tree)).visit(tree)
     box = built.python_file(name, text.encode("utf-8", "replace"))
     for child in box.get("children", []):
         facts["marks"].update(child[KEY].get("badges", []))
@@ -466,6 +495,7 @@ def _javascript(name, text):
             body = _js_function_body(node)
             facts["defs"][".".join(stack)] = (_js_leaves(body, False, own), _js_leaves(body, True, own))
             facts["lines"][".".join(stack)] = node.start_point[0] + 1
+            facts["kinds"][".".join(stack)] = "class" if "class" in node.type else "function"
         owner = ".".join(stack) or MODULE
         spelled = ""
         if node.type == "call_expression":
@@ -783,22 +813,32 @@ def _difference(these, those):
 
 
 def _functions(old, new):
-    """[{"name", "line", "how"}] for the definitions in `new` that are new ("new") or whose code changed ("changed")
-    since `old`, in line order; a definition only renamed, or only reworded in its comments, is neither. A changed
-    Python one also lists the names its code no longer uses ("gone") and now uses ("added"), for the merge question."""
-    old = old or _empty()
+    """[{"name", "line", "how", "kind"}] for the definitions in `new` that are new ("new") or whose code changed
+    ("changed") since `old`, in line order, then those `old` had that `new` does not ("removed", at their old line;
+    `new` None for a deleted file); a definition only renamed, or only reworded in its comments, is none of these. A
+    changed Python one also lists the names its code no longer uses ("gone") and now uses ("added"), for the merge
+    question (#9492). `kind` is "class" or "function"."""
+    old, new = old or _empty(), new or _empty()
     renames = _renames(old, new)
     found = []
     for name, (exact, _shape) in new["defs"].items():
         was = renames.get(name, name)
         before = old["defs"].get(was)
         if before is None or before[0] != exact:
-            fn = {"name": name, "line": new["lines"].get(name), "how": "new" if before is None else "changed"}
+            fn = {"name": name, "line": new["lines"].get(name), "how": "new" if before is None else "changed",
+                  "kind": new["kinds"].get(name, "function")}
             if before is not None and name in new["uses"]:
                 then, now = old["uses"].get(was, set()), new["uses"][name]
                 fn.update(gone=_difference(then, now), added=_difference(now, then))
             found.append(fn)
-    return sorted(found, key=lambda f: (f["line"] or 0, f["name"]))
+    kept = set(renames.values())
+    removed = [{"name": name, "line": old["lines"].get(name), "how": "removed", "kind": old["kinds"].get(name, "function")}
+               for name in old["defs"] if name not in new["defs"] and name not in kept
+               and not any(name.startswith(other + ".") for other in old["defs"] if other not in new["defs"] and other not in kept)]
+    def key(f):
+        return f["line"] or 0, f["name"]
+
+    return sorted(found, key=key) + sorted(removed, key=key)
 
 
 def classify(root, start, end):
@@ -825,6 +865,8 @@ def classify(root, start, end):
                 note(path, ("code", f"moved {old_path} to {new_path}", f"It moved here from {old_path}."))
             elif new_path is None:
                 note(path, ("code", f"removed {old_path}", "This file was deleted."))
+                gone = (_python if what == "python" else _javascript)(old_path, _show(root, start, old_path) or "")
+                files[path]["functions"] = _functions(gone, None)  # every definition it held, removed (#9492)
             else:
                 read = _python if what == "python" else _javascript
                 new = read(new_path, _show(root, end, new_path))

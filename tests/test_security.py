@@ -157,8 +157,8 @@ class SecurityTest(unittest.TestCase):
 
         self.assertEqual(kinds("write_atomic()"), [])
         self.assertEqual(kinds("ask()"), [])  # the choice is read in opted_in()
-        self.assertEqual(kinds("opted_in()"), ["env", "env"])
-        self.assertEqual([n["fact"]["name"] for n in found["opted_in()"]], ["MEET_YOUR_CODE_MODEL", "ASBUILT_MODEL"])
+        self.assertEqual(kinds("opted_in()"), ["env"])
+        self.assertEqual([n["fact"]["name"] for n in found["opted_in()"]], ["MEET_YOUR_CODE_MODEL"])
         for note in found["opted_in()"]:
             self.assertNotIn("outside", note["plain"] + note["expert"])
             self.assertNotIn("sends", note["plain"] + note["expert"])

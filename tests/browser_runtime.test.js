@@ -15,8 +15,7 @@ import test from "node:test";
 import { chromium } from "playwright-core";
 import { READY } from "../src/meet_your_code/page/browser.js";
 
-// ASBUILT_BROWSER_RUNTIME is the name before the rename (D-029), still read when the new one is unset.
-const RUNTIME = process.env.MEET_YOUR_CODE_BROWSER_RUNTIME ?? process.env.ASBUILT_BROWSER_RUNTIME;
+const RUNTIME = process.env.MEET_YOUR_CODE_BROWSER_RUNTIME;
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",

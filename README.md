@@ -189,7 +189,7 @@ MEET_YOUR_CODE_MODEL=1 uv run python -m meet_your_code.notes built.json noted.js
 uv run meet-your-code noted.json
 ```
 
-Any other value, or leaving it unset, does not call out and adds no model notes. The setting's old name, `ASBUILT_MODEL`, still works when `MEET_YOUR_CODE_MODEL` is unset. A reply that
+Any other value, or leaving it unset, does not call out and adds no model notes. A reply that
 is not the notes asked for is thrown away and the output file is left unchanged. The model
 cannot add boxes. A function or class nested inside another is not its own box yet.
 

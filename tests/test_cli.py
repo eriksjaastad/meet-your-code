@@ -172,7 +172,7 @@ class CliTest(unittest.TestCase):
         self.assertIn("watch of meet-your-code/plan.json failed", err.getvalue())
         self.assertIn("RuntimeError: boom", err.getvalue())
 
-    def test_with_no_plan_given_the_old_default_is_read_when_it_is_the_only_one(self):
+    def test_with_no_plan_given_the_default_plan_is_read(self):
         def plan_used(files):
             with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
                 for rel in files:
@@ -187,8 +187,7 @@ class CliTest(unittest.TestCase):
                         time.sleep(0.05)
                 return err.getvalue()
 
-        self.assertIn("watch of asbuilt/plan.json failed", plan_used(["asbuilt/plan.json"]))
-        self.assertIn("watch of meet-your-code/plan.json failed", plan_used(["asbuilt/plan.json", "meet-your-code/plan.json"]))
+        self.assertIn("watch of meet-your-code/plan.json failed", plan_used(["meet-your-code/plan.json"]))
         self.assertIn("watch of meet-your-code/plan.json failed", plan_used([]))
 
     def test_a_taken_port_ends_with_a_message_that_names_it_and_exit_code_2(self):
@@ -263,8 +262,8 @@ class OnlyTheNewNameTest(unittest.TestCase):
         run = subprocess.run([sys.executable, "-m", "meet_your_code", "--help"], capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertTrue(run.stdout.startswith("usage: meet-your-code"))
-        # No code answers to the old name. (A folder named asbuilt on the path, such as this checkout's own
-        # folder before it is moved, is an empty namespace, not the old package.)
+        # No code answers to the old name. (A folder named asbuilt on the path would be an empty
+        # namespace, not the old package.)
         import importlib.util
 
         for old in ("asbuilt.cli", "asbuilt.teach", "asbuilt.__main__"):

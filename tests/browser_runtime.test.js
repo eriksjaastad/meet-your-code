@@ -182,7 +182,11 @@ test("browser page with the real runtime charts exactly what the command line ch
     write(big, "huge.js", bundle(40000));
     await context.setOffline(true);
     await page.setInputFiles("#folder-input", big);
-    await page.getByText("huge.js: larger than 512 KB, so not read in the browser").first().waitFor({ timeout: 120_000 });
+    // The notice names the count in view and folds the file names under "Show it" (#9400), as a person sees it.
+    const unread = page.locator(".ov-notice", { hasText: "Files Meet Your Code could not read (1)." });
+    await unread.waitFor({ timeout: 120_000 });
+    await unread.getByText("Show it").click();
+    await unread.getByText("huge.js: larger than 512 KB, so not read in the browser").waitFor({ state: "visible" });
     assert.match(await page.textContent("#overview-root"), /1 file/);
 
     // The public-repository page, with GitHub stood in by routes serving the same sample project:
